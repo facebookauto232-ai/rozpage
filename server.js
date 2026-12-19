@@ -1,0 +1,688 @@
+// RozPage standalone server — one file, no npm packages.
+// Runs on Bun (https://bun.sh). Database: SQLite file in DATA_DIR.
+// It serves the website (public/), the API (/api/*), and the 24/7 posting
+// worker in the same process, so a small server is enough.
+//
+// Security notes:
+// - Passwords: PBKDF2-SHA256, salted. The real password is never stored.
+// - Sessions: random token in an HttpOnly cookie; only its SHA-256 hash is
+//   stored in the database.
+// - Facebook Page tokens: encrypted at rest with AES-256-GCM using
+//   TOKEN_SECRET from the environment. The API never returns a full token.
+
+import { Database } from "bun:sqlite";
+import { createHash, pbkdf2Sync, randomBytes, createCipheriv, createDecipheriv, timingSafeEqual } from "node:crypto";
+import { mkdirSync, readFileSync, existsSync } from "node:fs";
+import { join, extname } from "node:path";
+
+const PORT = Number(process.env.PORT || 8080);
+const DATA_DIR = process.env.DATA_DIR || "./data";
+const TOKEN_SECRET = process.env.TOKEN_SECRET || "";
+if (TOKEN_SECRET.length < 32) {
+  console.error("STOP: TOKEN_SECRET is missing or too short (needs 32+ characters). See .env.example / the deployment guide. The server will not store Facebook tokens without encryption.");
+  process.exit(1);
+}
+mkdirSync(DATA_DIR, { recursive: true });
+const db = new Database(join(DATA_DIR, "rozpage.db"));
+db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
+
+// ---------------------------------------------------------------------------
+// Database schema (migrations run automatically on every start; safe to
+// re-run, they never delete data)
+// ---------------------------------------------------------------------------
+db.exec(`
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+  contact TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'customer', status TEXT NOT NULL DEFAULT 'active',
+  reset_code_hash TEXT, reset_code_expires_at INTEGER,
+  last_login_at INTEGER, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE, device_label TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS login_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER,
+  contact TEXT NOT NULL DEFAULT '', ok INTEGER NOT NULL DEFAULT 1,
+  device_label TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS license_keys (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE,
+  plan_key TEXT NOT NULL, duration_days INTEGER,
+  status TEXT NOT NULL DEFAULT 'unused', account_id INTEGER,
+  note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+  activated_at INTEGER, expires_at INTEGER);
+CREATE TABLE IF NOT EXISTS pages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+  label TEXT NOT NULL, page_id TEXT NOT NULL, token_enc TEXT NOT NULL,
+  token_last4 TEXT NOT NULL, fb_name TEXT,
+  last_test_status TEXT NOT NULL DEFAULT 'not_tested',
+  last_test_message TEXT, last_tested_at INTEGER, created_at INTEGER NOT NULL,
+  UNIQUE(account_id, page_id));
+CREATE TABLE IF NOT EXISTS sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+  page_row_id INTEGER NOT NULL, platform TEXT NOT NULL, input TEXT NOT NULL,
+  account_name TEXT NOT NULL DEFAULT '', videos_per_day INTEGER NOT NULL DEFAULT 1,
+  times TEXT NOT NULL DEFAULT '["19:00"]', start_date TEXT NOT NULL,
+  tz_offset_minutes INTEGER NOT NULL DEFAULT 300,
+  schedule_mode TEXT NOT NULL DEFAULT 'facebook',
+  fixed_hashtags TEXT NOT NULL DEFAULT '', safe_mode INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'running', problem_message TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS queue_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL,
+  video_url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+  caption TEXT NOT NULL DEFAULT '', caption_edited INTEGER NOT NULL DEFAULT 0,
+  selected INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'waiting',
+  scheduled_at INTEGER, fb_video_id TEXT, fb_link TEXT, error TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  UNIQUE(source_id, video_url));
+CREATE TABLE IF NOT EXISTS activity_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS admin_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_queue_due ON queue_items(status, scheduled_at);
+CREATE INDEX IF NOT EXISTS idx_pages_account ON pages(account_id);
+CREATE INDEX IF NOT EXISTS idx_sources_account ON sources(account_id);
+`);
+
+// First start only: load the owner's real brand / plans / Terms / Privacy
+// from config.json (exported from her RozPage Admin settings). No passwords,
+// no Facebook tokens, and no license keys are in that file.
+function getSetting(key, fallback) {
+  const row = db.query("SELECT value FROM settings WHERE key=?").get(key);
+  if (!row) return fallback;
+  try { return JSON.parse(row.value); } catch { return fallback; }
+}
+function setSetting(key, value) {
+  db.query("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    .run(key, JSON.stringify(value));
+}
+if (!db.query("SELECT key FROM settings WHERE key='brand'").get() && existsSync("./config.json")) {
+  const cfg = JSON.parse(readFileSync("./config.json", "utf8"));
+  if (cfg.brand) setSetting("brand", cfg.brand);
+  if (Array.isArray(cfg.plans) && cfg.plans.length) setSetting("plans", cfg.plans);
+  if (cfg.terms) setSetting("terms", cfg.terms);
+  if (cfg.privacy) setSetting("privacy", cfg.privacy);
+  console.log("First start: loaded brand, plans, Terms and Privacy from config.json");
+}
+const brand = () => getSetting("brand", { name: "RozPage", tagline: "Manage many Facebook Pages.", whatsapp: "", supportEmail: "", appLink: "", accent: "#1877f2" });
+const plans = () => getSetting("plans", [
+  { key: "trial", name: "Trial", pricePkr: 0, maxPages: 2, maxDevices: 1, defaultDays: 3 },
+  { key: "starter", name: "Starter", pricePkr: 500, maxPages: 10, maxDevices: 2, defaultDays: 30 },
+  { key: "pro", name: "Pro", pricePkr: 1000, maxPages: 50, maxDevices: 3, defaultDays: 30 },
+  { key: "agency", name: "Agency", pricePkr: 3000, maxPages: 300, maxDevices: 5, defaultDays: 30 },
+]);
+const planOf = (key) => plans().find((p) => p.key === key) || plans()[0];
+const now = () => Date.now();
+const logActivity = (accountId, kind, message) =>
+  db.query("INSERT INTO activity_log(account_id,kind,message,created_at) VALUES(?,?,?,?)").run(accountId || 0, kind, String(message).slice(0, 500), now());
+const audit = (action, detail) =>
+  db.query("INSERT INTO admin_audit(action,detail,created_at) VALUES(?,?,?)").run(action, String(detail || "").slice(0, 500), now());
+
+// ---------------------------------------------------------------------------
+// Crypto helpers
+// ---------------------------------------------------------------------------
+const sha256 = (s) => createHash("sha256").update(s).digest("hex");
+function hashPassword(pw) {
+  const salt = randomBytes(16);
+  return `pbkdf2$120000$${salt.toString("hex")}$${pbkdf2Sync(pw, salt, 120000, 32, "sha256").toString("hex")}`;
+}
+function verifyPassword(pw, stored) {
+  const [, iters, saltHex, hashHex] = String(stored).split("$");
+  if (!saltHex || !hashHex) return false;
+  const calc = pbkdf2Sync(pw, Buffer.from(saltHex, "hex"), Number(iters) || 120000, 32, "sha256");
+  const want = Buffer.from(hashHex, "hex");
+  return calc.length === want.length && timingSafeEqual(calc, want);
+}
+const encKey = createHash("sha256").update(TOKEN_SECRET).digest();
+function encryptToken(plain) {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", encKey, iv);
+  const body = Buffer.concat([c.update(plain, "utf8"), c.final()]);
+  return [iv, c.getAuthTag(), body].map((b) => b.toString("base64")).join(".");
+}
+function decryptToken(stored) {
+  const [iv, tag, body] = String(stored).split(".").map((s) => Buffer.from(s, "base64"));
+  const d = createDecipheriv("aes-256-gcm", encKey, iv);
+  d.setAuthTag(tag);
+  return Buffer.concat([d.update(body), d.final()]).toString("utf8");
+}
+
+// ---------------------------------------------------------------------------
+// Accounts, sessions, licenses
+// ---------------------------------------------------------------------------
+function normalizeContact(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) return s;
+  const digits = s.replace(/[\s()-]/g, "");
+  if (/^\+?\d{7,15}$/.test(digits)) return digits;
+  return null;
+}
+function licenseFor(account) {
+  if (!account) return { status: "none" };
+  if (account.role === "owner") return { status: "active", lifetime: true, planKey: "owner", planName: "Owner", maxPages: 100000, maxDevices: 100, expiresAt: null, daysLeft: null };
+  const row = db.query("SELECT * FROM license_keys WHERE account_id=? ORDER BY id DESC LIMIT 1").get(account.id);
+  if (!row) return { status: "none", maxPages: 0, maxDevices: 1 };
+  const p = planOf(row.plan_key);
+  let status = row.status;
+  if (status === "active" && row.expires_at && row.expires_at < now()) status = "expired";
+  return {
+    status, planKey: row.plan_key, planName: p.name, maxPages: p.maxPages, maxDevices: p.maxDevices,
+    lifetime: !row.expires_at && status === "active", expiresAt: row.expires_at,
+    daysLeft: row.expires_at ? Math.max(0, Math.ceil((row.expires_at - now()) / 86400000)) : null,
+    codeLast4: row.code.slice(-4),
+  };
+}
+function publicAccount(a) {
+  return { id: a.id, name: a.name, contact: a.contact, role: a.role, status: a.status, createdAt: a.created_at, lastLoginAt: a.last_login_at };
+}
+function makeSession(account, deviceLabel, remember) {
+  const token = randomBytes(32).toString("base64url");
+  const days = remember ? 30 : 1;
+  db.query("INSERT INTO sessions(account_id,token_hash,device_label,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?)")
+    .run(account.id, sha256(token), String(deviceLabel || "").slice(0, 120), now(), now(), now() + days * 86400000);
+  db.query("UPDATE accounts SET last_login_at=? WHERE id=?").run(now(), account.id);
+  return { token, maxAge: days * 86400 };
+}
+function accountFromRequest(req) {
+  const cookie = req.headers.get("cookie") || "";
+  const m = cookie.match(/(?:^|;\s*)rozpage_session=([^;]+)/);
+  const bearer = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+  const token = m ? decodeURIComponent(m[1]) : bearer;
+  if (!token) return null;
+  const s = db.query("SELECT * FROM sessions WHERE token_hash=? AND revoked=0").get(sha256(token));
+  if (!s || s.expires_at < now()) return null;
+  db.query("UPDATE sessions SET last_seen_at=? WHERE id=?").run(now(), s.id);
+  const a = db.query("SELECT * FROM accounts WHERE id=?").get(s.account_id);
+  if (!a || a.status === "blocked") return null;
+  return { account: a, session: s };
+}
+
+// ---------------------------------------------------------------------------
+// Facebook + TikTok
+// ---------------------------------------------------------------------------
+const GRAPH = "https://graph.facebook.com/v21.0";
+async function graphJson(url, init) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(180000), ...init });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) {
+    const e = data.error || {};
+    throw new Error(e.message ? `Facebook said: ${e.message}` : `Facebook returned HTTP ${res.status}.`);
+  }
+  return data;
+}
+async function testPageToken(page) {
+  const token = decryptToken(page.token_enc);
+  try {
+    const d = await graphJson(`${GRAPH}/${encodeURIComponent(page.page_id)}?fields=id,name,category&access_token=${encodeURIComponent(token)}`);
+    if (String(d.id) !== String(page.page_id)) throw new Error(`Facebook returned Page ${d.id}, not ${page.page_id}. Check the Page ID and token belong together.`);
+    db.query("UPDATE pages SET fb_name=?, last_test_status='connected', last_test_message=?, last_tested_at=? WHERE id=?")
+      .run(d.name || null, `Connected to “${d.name || page.label}”.`, now(), page.id);
+    return { ok: true, message: `Connected to “${d.name || page.label}”.` };
+  } catch (e) {
+    const message = String(e.message || e).slice(0, 400);
+    db.query("UPDATE pages SET last_test_status='failed', last_test_message=?, last_tested_at=? WHERE id=?").run(message, now(), page.id);
+    return { ok: false, message };
+  }
+}
+function cleanCaption(raw, fixedHashtags) {
+  let t = String(raw || "").replace(/https?:\/\/\S+/g, " ").replace(/@[\w.]+/g, " ").replace(/\s+/g, " ").trim();
+  const ownTags = [...new Set((t.match(/#[\p{L}\p{N}_]+/gu) || []).map((x) => x.toLowerCase()))];
+  t = t.replace(/#[\p{L}\p{N}_]+/gu, " ").replace(/\s+/g, " ").trim();
+  const fixed = String(fixedHashtags || "").split(/[\s,]+/).filter(Boolean).map((x) => (x.startsWith("#") ? x : "#" + x).toLowerCase());
+  const tags = [...new Set([...ownTags, ...fixed, "#reels", "#fbreels", "#viral", "#trending", "#shorts"])].slice(0, 8);
+  return [t || "New video", "", tags.join(" ")].join("\n").slice(0, 2000);
+}
+async function downloadVideo(url) {
+  const host = (() => { try { return new URL(url).hostname; } catch { return ""; } })();
+  if (/(^|\.)tiktok\.com$/.test(host)) {
+    const res = await fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(url)}`, { headers: { "user-agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(30000) });
+    const data = await res.json().catch(() => null);
+    const play = data?.data?.play || data?.data?.wmplay;
+    if (!play) throw new Error("TikTok download failed: the resolver returned no video file. Check the link is a public TikTok video, then retry.");
+    const file = await fetch(play, { signal: AbortSignal.timeout(180000) });
+    if (!file.ok) throw new Error(`TikTok video file download failed (HTTP ${file.status}). Retry later.`);
+    const bytes = await file.arrayBuffer();
+    if (bytes.byteLength > 300 * 1024 * 1024) throw new Error("This video is over 300 MB. This server skips it to stay safe.");
+    return { bytes, title: data?.data?.title || "" };
+  }
+  if (/\.mp4($|\?)/i.test(url)) {
+    const file = await fetch(url, { signal: AbortSignal.timeout(180000) });
+    if (!file.ok) throw new Error(`Video file download failed (HTTP ${file.status}).`);
+    return { bytes: await file.arrayBuffer(), title: "" };
+  }
+  throw new Error("This standalone version downloads TikTok video links and direct .mp4 links. YouTube/Instagram profile scanning is not in this package yet — paste TikTok video links, or ask your developer to add that module. Nothing was posted.");
+}
+async function uploadToFacebook(page, item, source, scheduledAt) {
+  const token = decryptToken(page.token_enc);
+  const { bytes, title } = await downloadVideo(item.video_url);
+  const caption = item.caption_edited && item.caption ? item.caption : cleanCaption(item.caption || item.title || title, source.fixed_hashtags);
+  const form = new FormData();
+  form.append("source", new Blob([bytes], { type: "video/mp4" }), "video.mp4");
+  form.append("title", caption.split("\n")[0].slice(0, 250));
+  form.append("description", caption);
+  form.append("access_token", token);
+  const future = scheduledAt && scheduledAt > now() + 10 * 60000;
+  if (future) {
+    form.append("published", "false");
+    form.append("scheduled_publish_time", String(Math.floor(scheduledAt / 1000)));
+  }
+  const d = await graphJson(`${GRAPH}/${encodeURIComponent(page.page_id)}/videos`, { method: "POST", body: form });
+  if (!d.id) throw new Error("Facebook accepted the upload but returned no video ID. Check Meta Business Suite before retrying, so you do not post twice.");
+  return { fbVideoId: String(d.id), fbLink: `https://www.facebook.com/${d.id}`, scheduled: !!future, caption };
+}
+const isRestriction = (msg) => /restrict|policy|permission|blocked|spam|abuse|quality|not allowed|(#200|#368|#10\b)/i.test(String(msg));
+
+async function processItem(itemId, mode) {
+  const item = db.query("SELECT * FROM queue_items WHERE id=?").get(itemId);
+  if (!item || ["posted", "scheduled"].includes(item.status)) return { skipped: true };
+  const source = db.query("SELECT * FROM sources WHERE id=?").get(item.source_id);
+  const page = source && db.query("SELECT * FROM pages WHERE id=?").get(source.page_row_id);
+  if (!source || !page) throw new Error("The source or Page for this video no longer exists.");
+  const account = db.query("SELECT * FROM accounts WHERE id=?").get(source.account_id);
+  if (!account || account.status === "blocked" || licenseFor(account).status !== "active") return { skipped: true, reason: "license" };
+  db.query("UPDATE queue_items SET status='working', updated_at=? WHERE id=?").run(now(), item.id);
+  try {
+    const when = mode === "schedule" ? item.scheduled_at : null;
+    const r = await uploadToFacebook(page, item, source, when);
+    db.query("UPDATE queue_items SET status=?, fb_video_id=?, fb_link=?, caption=?, error=NULL, updated_at=? WHERE id=?")
+      .run(r.scheduled ? "scheduled" : "posted", r.fbVideoId, r.fbLink, r.caption, now(), item.id);
+    logActivity(source.account_id, r.scheduled ? "scheduled" : "posted", `${page.label}: video ${r.scheduled ? "scheduled on Facebook" : "posted"} (${r.fbLink})`);
+    return { ok: true, status: r.scheduled ? "scheduled" : "posted", fbLink: r.fbLink };
+  } catch (e) {
+    const message = String(e.message || e).slice(0, 600);
+    db.query("UPDATE queue_items SET status='failed', error=?, updated_at=? WHERE id=?").run(message, now(), item.id);
+    if (source.safe_mode && isRestriction(message)) {
+      db.query("UPDATE sources SET status='paused', problem_message=?, updated_at=? WHERE id=?")
+        .run(`Safe Mode paused this source. ${message} Check Page Quality in Meta Business Suite before you resume.`, now(), source.id);
+    }
+    logActivity(source.account_id, "failed", `${page.label}: ${message}`);
+    return { ok: false, error: message };
+  }
+}
+
+// 24/7 worker: every 5 minutes, recover stuck items, publish due videos
+// (daily mode), and keep about 25 days scheduled ahead (facebook mode).
+let workerRunning = false;
+async function workerTick() {
+  if (workerRunning) return;
+  workerRunning = true;
+  try {
+    db.query("UPDATE queue_items SET status='waiting' WHERE status='working' AND updated_at < ?").run(now() - 15 * 60000);
+    const due = db.query(`SELECT q.id FROM queue_items q JOIN sources s ON s.id=q.source_id
+      WHERE q.status='waiting' AND q.selected=1 AND s.status='running' AND q.scheduled_at IS NOT NULL AND q.scheduled_at <= ?
+      ORDER BY q.scheduled_at LIMIT 8`).all(now());
+    for (const r of due) await processItem(r.id, "publish");
+    const ahead = db.query(`SELECT q.id FROM queue_items q JOIN sources s ON s.id=q.source_id
+      WHERE q.status='waiting' AND q.selected=1 AND s.status='running' AND s.schedule_mode='facebook'
+      AND q.scheduled_at > ? AND q.scheduled_at <= ? ORDER BY q.scheduled_at LIMIT 4`)
+      .all(now() + 10 * 60000, now() + 25 * 86400000);
+    for (const r of ahead) await processItem(r.id, "schedule");
+  } catch (e) { console.error("Worker error:", e); }
+  workerRunning = false;
+}
+setInterval(workerTick, 5 * 60000);
+setTimeout(workerTick, 15000);
+
+// ---------------------------------------------------------------------------
+// Scheduling maths: selected waiting videos fill the plan's daily times,
+// starting on the start date, in the customer's own timezone offset.
+// ---------------------------------------------------------------------------
+function reslot(source) {
+  const times = JSON.parse(source.times || '["19:00"]').slice(0, Math.max(1, source.videos_per_day));
+  const items = db.query("SELECT * FROM queue_items WHERE source_id=? AND selected=1 AND status IN ('waiting','failed') ORDER BY id").all(source.id);
+  const [y, m, d] = source.start_date.split("-").map(Number);
+  let slot = 0;
+  const taken = new Set(db.query("SELECT scheduled_at FROM queue_items WHERE source_id=? AND status IN ('scheduled','posted') AND scheduled_at IS NOT NULL").all(source.id).map((r) => r.scheduled_at));
+  for (const item of items) {
+    let at;
+    do {
+      const day = Math.floor(slot / times.length);
+      const [hh, mm] = times[slot % times.length].split(":").map(Number);
+      at = Date.UTC(y, m - 1, d + day, hh || 19, mm || 0) - source.tz_offset_minutes * 60000;
+      slot++;
+    } while (taken.has(at) || at < now() - 60000 && slot < 10000 && items.length > 0 && at < now() - 86400000);
+    // A slot already in the past is fine for the first video (the worker
+    // publishes it on its next check); later videos keep their plan times.
+    db.query("UPDATE queue_items SET scheduled_at=?, updated_at=? WHERE id=?").run(at, now(), item.id);
+    taken.add(at);
+  }
+  db.query("UPDATE queue_items SET scheduled_at=NULL WHERE source_id=? AND selected=0 AND status='waiting'").run(source.id);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP API
+// ---------------------------------------------------------------------------
+const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", ...headers } });
+const fail = (message, status = 400) => json({ error: message }, status);
+const needActive = (account) => licenseFor(account).status === "active";
+const ownPage = (account, id) => db.query("SELECT * FROM pages WHERE id=? AND account_id=?").get(Number(id), account.id);
+const ownSource = (account, id) => db.query("SELECT * FROM sources WHERE id=? AND account_id=?").get(Number(id), account.id);
+function pageView(p) {
+  const { token_enc, ...rest } = p;
+  return rest;
+}
+function sessionCookie(s, req) {
+  const secure = (req.headers.get("x-forwarded-proto") || new URL(req.url).protocol.replace(":", "")) === "https";
+  return `rozpage_session=${encodeURIComponent(s.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${s.maxAge}${secure ? "; Secure" : ""}`;
+}
+function newKeyCode() {
+  const abc = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  const part = () => [...randomBytes(4)].map((b) => abc[b % abc.length]).join("");
+  return `ROZ-${part()}-${part()}-${part()}`;
+}
+
+async function api(req, path) {
+  const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+  const auth = accountFromRequest(req);
+  const account = auth?.account;
+  const ownerOnly = () => account && account.role === "owner";
+
+  if (path === "/api/public") return json({ brand: brand(), plans: plans(), terms: getSetting("terms", ""), privacy: getSetting("privacy", ""), ownerExists: !!db.query("SELECT id FROM accounts WHERE role='owner'").get() });
+  if (path === "/api/health") return json({ ok: true, app: brand().name, time: new Date().toISOString() });
+
+  if (path === "/api/setup-owner" && req.method === "POST") {
+    if (db.query("SELECT id FROM accounts WHERE role='owner'").get()) return fail("The owner account is already set up. Please log in.");
+    const contact = normalizeContact(body.contact);
+    if (!contact || String(body.name || "").trim().length < 2) return fail("Type your name and a correct email or mobile number.");
+    if (String(body.password || "").length < 8) return fail("Password needs at least 8 characters.");
+    const info = db.query("INSERT INTO accounts(name,contact,password_hash,role,created_at) VALUES(?,?,?,'owner',?)")
+      .run(String(body.name).trim().slice(0, 80), contact, hashPassword(body.password), now());
+    const a = db.query("SELECT * FROM accounts WHERE id=?").get(Number(info.lastInsertRowid));
+    audit("owner_created", contact);
+    const s = makeSession(a, body.deviceLabel, true);
+    return json({ account: publicAccount(a), license: licenseFor(a) }, 200, { "set-cookie": sessionCookie(s, req) });
+  }
+  if (path === "/api/signup" && req.method === "POST") {
+    const contact = normalizeContact(body.contact);
+    if (!contact || String(body.name || "").trim().length < 2) return fail("Type your name and a correct email or mobile number.");
+    if (String(body.password || "").length < 8) return fail("Password needs at least 8 characters.");
+    if (db.query("SELECT id FROM accounts WHERE contact=?").get(contact)) return fail("This mobile/email is already registered. Please log in.");
+    const info = db.query("INSERT INTO accounts(name,contact,password_hash,created_at) VALUES(?,?,?,?)")
+      .run(String(body.name).trim().slice(0, 80), contact, hashPassword(body.password), now());
+    const a = db.query("SELECT * FROM accounts WHERE id=?").get(Number(info.lastInsertRowid));
+    const s = makeSession(a, body.deviceLabel, body.remember !== false);
+    return json({ account: publicAccount(a), license: licenseFor(a) }, 200, { "set-cookie": sessionCookie(s, req) });
+  }
+  if (path === "/api/login" && req.method === "POST") {
+    const contact = normalizeContact(body.contact) || "";
+    const a = db.query("SELECT * FROM accounts WHERE contact=?").get(contact);
+    const ok = a && verifyPassword(String(body.password || ""), a.password_hash);
+    db.query("INSERT INTO login_events(account_id,contact,ok,device_label,message,created_at) VALUES(?,?,?,?,?,?)")
+      .run(a?.id ?? null, contact, ok ? 1 : 0, String(body.deviceLabel || "").slice(0, 120), ok ? "Login" : "Wrong password or account", now());
+    if (!ok) return fail("Mobile/email or password is wrong. Check both and try again.", 401);
+    if (a.status === "blocked") return fail("This account is blocked. Contact the seller on WhatsApp.", 403);
+    // Device limit: never kick an old device silently.
+    const lic = licenseFor(a);
+    const live = db.query("SELECT * FROM sessions WHERE account_id=? AND revoked=0 AND expires_at>? ORDER BY last_seen_at DESC").all(a.id, now());
+    if (a.role !== "owner" && lic.status === "active" && live.length >= lic.maxDevices && !body.removeSessionId) {
+      return json({ error: `Your plan allows ${lic.maxDevices} device(s), and they are all in use. Remove one old device to log in here.`, devices: live.map((s) => ({ id: s.id, deviceLabel: s.device_label, lastSeenAt: s.last_seen_at })) }, 409);
+    }
+    if (body.removeSessionId) db.query("UPDATE sessions SET revoked=1 WHERE id=? AND account_id=?").run(Number(body.removeSessionId), a.id);
+    const s = makeSession(a, body.deviceLabel, body.remember !== false);
+    return json({ account: publicAccount(a), license: lic }, 200, { "set-cookie": sessionCookie(s, req) });
+  }
+  if (path === "/api/reset-password" && req.method === "POST") {
+    const contact = normalizeContact(body.contact) || "";
+    const a = db.query("SELECT * FROM accounts WHERE contact=?").get(contact);
+    if (!a || !a.reset_code_hash || a.reset_code_expires_at < now() || sha256(String(body.code || "").trim()) !== a.reset_code_hash)
+      return fail("That reset code is wrong or expired. Ask the seller for a new code.");
+    if (String(body.password || "").length < 8) return fail("Password needs at least 8 characters.");
+    db.query("UPDATE accounts SET password_hash=?, reset_code_hash=NULL, reset_code_expires_at=NULL WHERE id=?").run(hashPassword(body.password), a.id);
+    db.query("UPDATE sessions SET revoked=1 WHERE account_id=?").run(a.id);
+    return json({ ok: true, message: "Password changed. Now log in with your new password." });
+  }
+
+  if (!account) return fail("Please log in first.", 401);
+  if (path === "/api/me") return json({ account: publicAccount(account), license: licenseFor(account), brand: brand(), plans: plans() });
+  if (path === "/api/logout") {
+    db.query("UPDATE sessions SET revoked=1 WHERE id=?").run(auth.session.id);
+    return json({ ok: true }, 200, { "set-cookie": "rozpage_session=; Path=/; HttpOnly; Max-Age=0" });
+  }
+  if (path === "/api/devices") {
+    if (req.method === "POST" && body.removeId) db.query("UPDATE sessions SET revoked=1 WHERE id=? AND account_id=?").run(Number(body.removeId), account.id);
+    return json({ devices: db.query("SELECT id,device_label,created_at,last_seen_at FROM sessions WHERE account_id=? AND revoked=0 AND expires_at>? ORDER BY last_seen_at DESC").all(account.id, now()), currentId: auth.session.id });
+  }
+  if (path === "/api/activate" && req.method === "POST") {
+    const code = String(body.code || "").trim().toUpperCase();
+    const row = db.query("SELECT * FROM license_keys WHERE code=?").get(code);
+    if (!row) return fail("This key was not found. Check every letter, or ask the seller.");
+    if (row.status === "blocked") return fail("This key is blocked. Contact the seller on WhatsApp.");
+    if (row.account_id && row.account_id !== account.id) return fail("This key already belongs to another account. One key = one customer.");
+    if (row.account_id === account.id && row.status === "active") return json({ ok: true, license: licenseFor(account), message: "This key is already active on your account." });
+    const expires = row.duration_days ? now() + row.duration_days * 86400000 : null;
+    db.query("UPDATE license_keys SET status='active', account_id=?, activated_at=?, expires_at=? WHERE id=?").run(account.id, now(), expires, row.id);
+    audit("key_activated", `${account.contact} · ${row.plan_key}`);
+    return json({ ok: true, license: licenseFor(account), message: "Key accepted. Your app is open now." });
+  }
+
+  // ---- Customer workspace ----
+  if (path === "/api/workspace") {
+    const pagesRows = db.query("SELECT * FROM pages WHERE account_id=? ORDER BY id").all(account.id).map(pageView);
+    const sourcesRows = db.query("SELECT * FROM sources WHERE account_id=? ORDER BY id").all(account.id).map((s) => ({
+      ...s, times: JSON.parse(s.times || "[]"),
+      counts: Object.fromEntries(db.query("SELECT status, COUNT(*) n FROM queue_items WHERE source_id=? GROUP BY status").all(s.id).map((r) => [r.status, r.n])),
+      nextAt: db.query("SELECT MIN(scheduled_at) t FROM queue_items WHERE source_id=? AND status='waiting' AND scheduled_at IS NOT NULL").get(s.id)?.t ?? null,
+    }));
+    return json({ pages: pagesRows, sources: sourcesRows, license: licenseFor(account),
+      activity: db.query("SELECT * FROM activity_log WHERE account_id=? ORDER BY id DESC LIMIT 50").all(account.id) });
+  }
+  const work = () => needActive(account) ? null : fail("Your license is not active. Enter your key, or contact the seller to renew. Your data is safe.", 403);
+
+  if (path === "/api/pages" && req.method === "POST") {
+    const blocked = work(); if (blocked) return blocked;
+    const label = String(body.label || "").trim(), pageId = String(body.pageId || "").trim(), token = String(body.token || "").trim();
+    if (!label || !/^\d{5,30}$/.test(pageId)) return fail("Type the Page name and the numeric Page ID.");
+    const existing = db.query("SELECT * FROM pages WHERE account_id=? AND page_id=?").get(account.id, pageId);
+    if (!existing && token.length < 20) return fail("Paste the full Page access token.");
+    if (!existing) {
+      const count = db.query("SELECT COUNT(*) n FROM pages WHERE account_id=?").get(account.id).n;
+      const lic = licenseFor(account);
+      if (count >= lic.maxPages) return fail(`Your ${lic.planName} plan allows ${lic.maxPages} Pages. Ask the seller to upgrade your plan.`);
+      db.query("INSERT INTO pages(account_id,label,page_id,token_enc,token_last4,created_at) VALUES(?,?,?,?,?,?)")
+        .run(account.id, label.slice(0, 120), pageId, encryptToken(token), token.slice(-4), now());
+    } else if (token.length >= 20) {
+      db.query("UPDATE pages SET label=?, token_enc=?, token_last4=?, last_test_status='not_tested' WHERE id=?")
+        .run(label.slice(0, 120), encryptToken(token), token.slice(-4), existing.id);
+    } else db.query("UPDATE pages SET label=? WHERE id=?").run(label.slice(0, 120), existing.id);
+    const page = db.query("SELECT * FROM pages WHERE account_id=? AND page_id=?").get(account.id, pageId);
+    const test = body.test === false ? null : await testPageToken(page);
+    return json({ page: pageView(db.query("SELECT * FROM pages WHERE id=?").get(page.id)), test });
+  }
+  if (path === "/api/pages/test" && req.method === "POST") {
+    const p = ownPage(account, body.id); if (!p) return fail("Page not found.", 404);
+    return json(await testPageToken(p));
+  }
+  if (path === "/api/pages/delete" && req.method === "POST") {
+    const p = ownPage(account, body.id); if (!p) return fail("Page not found.", 404);
+    for (const s of db.query("SELECT id FROM sources WHERE page_row_id=?").all(p.id)) db.query("DELETE FROM queue_items WHERE source_id=?").run(s.id);
+    db.query("DELETE FROM sources WHERE page_row_id=?").run(p.id);
+    db.query("DELETE FROM pages WHERE id=?").run(p.id);
+    return json({ ok: true });
+  }
+  if (path === "/api/sources" && req.method === "POST") {
+    const blocked = work(); if (blocked) return blocked;
+    const page = ownPage(account, body.pageRowId); if (!page) return fail("Choose one of your Pages first.");
+    const input = String(body.input || "").trim();
+    if (!/^https?:\/\//.test(input)) return fail("Paste the full source link (starting with https://).");
+    const platform = /tiktok\.com/.test(input) ? "tiktok" : /youtube\.com|youtu\.be/.test(input) ? "youtube" : /instagram\.com/.test(input) ? "instagram" : "other";
+    const perDay = Math.min(10, Math.max(1, Number(body.videosPerDay) || 1));
+    let times = (Array.isArray(body.times) ? body.times : []).filter((t) => /^\d{2}:\d{2}$/.test(t)).slice(0, perDay);
+    while (times.length < perDay) times.push(["09:00", "14:00", "19:00", "21:00"][times.length] || "19:00");
+    // Safe Mode: warn the customer in the answer when times are under 2h apart.
+    const mins = times.map((t) => { const [h, m] = t.split(":").map(Number); return h * 60 + m; }).sort((a, b) => a - b);
+    const tooClose = mins.some((v, i) => i > 0 && v - mins[i - 1] < 120);
+    const fields = [account.id, page.id, platform, input.slice(0, 500), String(body.accountName || "").slice(0, 120), perDay, JSON.stringify(times),
+      /^\d{4}-\d{2}-\d{2}$/.test(body.startDate || "") ? body.startDate : new Date().toISOString().slice(0, 10),
+      Math.max(-720, Math.min(840, Number(body.tzOffsetMinutes ?? 300))), body.scheduleMode === "daily" ? "daily" : "facebook",
+      String(body.fixedHashtags || "").slice(0, 300), body.safeMode === false ? 0 : 1];
+    let source = body.id ? ownSource(account, body.id) : null;
+    if (source) {
+      db.query(`UPDATE sources SET page_row_id=?, platform=?, input=?, account_name=?, videos_per_day=?, times=?, start_date=?, tz_offset_minutes=?, schedule_mode=?, fixed_hashtags=?, safe_mode=?, updated_at=? WHERE id=?`)
+        .run(fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7], fields[8], fields[9], fields[10], fields[11], now(), source.id);
+      source = db.query("SELECT * FROM sources WHERE id=?").get(source.id);
+    } else {
+      const info = db.query(`INSERT INTO sources(account_id,page_row_id,platform,input,account_name,videos_per_day,times,start_date,tz_offset_minutes,schedule_mode,fixed_hashtags,safe_mode,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(...fields, now(), now());
+      source = db.query("SELECT * FROM sources WHERE id=?").get(Number(info.lastInsertRowid));
+    }
+    reslot(source);
+    return json({ source, warning: tooClose ? "Safe Mode warning: two posting times are less than 2 hours apart on one Page. Space them out to stay safe with Facebook." : null,
+      note: platform === "tiktok" ? "Now paste this source's TikTok video links below (one per line). Automatic profile scanning is not in this standalone package yet." : "This package downloads TikTok video links and direct .mp4 links. YouTube/Instagram scanning needs the next module from your developer." });
+  }
+  if (path === "/api/sources/status" && req.method === "POST") {
+    const s = ownSource(account, body.id); if (!s) return fail("Source not found.", 404);
+    db.query("UPDATE sources SET status=?, problem_message=NULL, updated_at=? WHERE id=?").run(body.status === "paused" ? "paused" : "running", now(), s.id);
+    return json({ ok: true });
+  }
+  if (path === "/api/queue") {
+    const url = new URL(req.url);
+    const s = ownSource(account, url.searchParams.get("sourceId")); if (!s) return fail("Source not found.", 404);
+    return json({ items: db.query("SELECT * FROM queue_items WHERE source_id=? ORDER BY COALESCE(scheduled_at, 9999999999999), id LIMIT 500").all(s.id) });
+  }
+  if (path === "/api/queue/add" && req.method === "POST") {
+    const blocked = work(); if (blocked) return blocked;
+    if (body.rights !== true) return fail("Please tick the box first: these are your own videos, or you have permission to post them.");
+    const s = ownSource(account, body.sourceId); if (!s) return fail("Source not found.", 404);
+    const links = [...new Set(String(body.links || "").split(/\s+/).map((x) => x.trim()).filter((x) => /^https?:\/\//.test(x)))].slice(0, 1000);
+    if (!links.length) return fail("Paste at least one full video link, one per line.");
+    let added = 0, skipped = 0;
+    for (const link of links) {
+      const r = db.query("INSERT OR IGNORE INTO queue_items(source_id,video_url,created_at,updated_at) VALUES(?,?,?,?)").run(s.id, link.slice(0, 800), now(), now());
+      r.changes ? added++ : skipped++;
+    }
+    reslot(s);
+    return json({ ok: true, added, skipped, message: `${added} video(s) added to the queue.${skipped ? ` ${skipped} were already there, so they were not added twice.` : ""}` });
+  }
+  if (path === "/api/queue/update" && req.method === "POST") {
+    const item = db.query("SELECT q.* FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE q.id=? AND s.account_id=?").get(Number(body.id), account.id);
+    if (!item) return fail("Video not found.", 404);
+    if (typeof body.selected === "boolean") db.query("UPDATE queue_items SET selected=?, updated_at=? WHERE id=?").run(body.selected ? 1 : 0, now(), item.id);
+    if (typeof body.caption === "string") db.query("UPDATE queue_items SET caption=?, caption_edited=1, updated_at=? WHERE id=?").run(body.caption.slice(0, 2000), now(), item.id);
+    if (body.retry && item.status === "failed") db.query("UPDATE queue_items SET status='waiting', error=NULL, updated_at=? WHERE id=?").run(now(), item.id);
+    const s = db.query("SELECT * FROM sources WHERE id=?").get(item.source_id);
+    if (s) reslot(s);
+    return json({ ok: true });
+  }
+  if (path === "/api/queue/run" && req.method === "POST") {
+    const blocked = work(); if (blocked) return blocked;
+    const s = ownSource(account, body.sourceId); if (!s) return fail("Source not found.", 404);
+    // One tap works on a small batch so the request never times out; the
+    // 24/7 worker keeps going by itself after that.
+    const rows = db.query(`SELECT id, scheduled_at FROM queue_items WHERE source_id=? AND status='waiting' AND selected=1 AND scheduled_at IS NOT NULL
+      AND scheduled_at <= ? ORDER BY scheduled_at LIMIT 3`).all(s.id, s.schedule_mode === "facebook" ? now() + 25 * 86400000 : now());
+    const results = [];
+    for (const r of rows) results.push(await processItem(r.id, s.schedule_mode === "facebook" && r.scheduled_at > now() ? "schedule" : "publish"));
+    return json({ ok: true, tried: rows.length, results, message: rows.length ? "Batch finished. The 24/7 worker will continue the rest by itself — you can close the app." : "Nothing is due right now. The worker checks every 5 minutes." });
+  }
+
+  // ---- Owner Admin ----
+  if (path.startsWith("/api/admin/")) {
+    if (!ownerOnly()) return fail("Only the owner can open Admin.", 403);
+    if (path === "/api/admin/dashboard") return json({
+      customers: db.query("SELECT COUNT(*) n FROM accounts WHERE role='customer'").get().n,
+      activeKeys: db.query("SELECT COUNT(*) n FROM license_keys WHERE status='active'").get().n,
+      unusedKeys: db.query("SELECT COUNT(*) n FROM license_keys WHERE status='unused'").get().n,
+      pages: db.query("SELECT COUNT(*) n FROM pages").get().n,
+      sources: db.query("SELECT COUNT(*) n FROM sources").get().n,
+      posted: db.query("SELECT COUNT(*) n FROM queue_items WHERE status='posted'").get().n,
+      scheduled: db.query("SELECT COUNT(*) n FROM queue_items WHERE status='scheduled'").get().n,
+      waiting: db.query("SELECT COUNT(*) n FROM queue_items WHERE status='waiting'").get().n,
+      failed: db.query("SELECT COUNT(*) n FROM queue_items WHERE status='failed'").get().n,
+      audit: db.query("SELECT * FROM admin_audit ORDER BY id DESC LIMIT 50").all(),
+    });
+    if (path === "/api/admin/customers") return json({ customers: db.query("SELECT * FROM accounts WHERE role='customer' ORDER BY id DESC").all().map((a) => ({
+      ...publicAccount(a), license: licenseFor(a),
+      pages: db.query("SELECT COUNT(*) n FROM pages WHERE account_id=?").get(a.id).n,
+      sources: db.query("SELECT COUNT(*) n FROM sources WHERE account_id=?").get(a.id).n,
+      devices: db.query("SELECT COUNT(*) n FROM sessions WHERE account_id=? AND revoked=0 AND expires_at>?").get(a.id, now()).n,
+    })) });
+    if (path === "/api/admin/customers/action" && req.method === "POST") {
+      const a = db.query("SELECT * FROM accounts WHERE id=? AND role='customer'").get(Number(body.id));
+      if (!a) return fail("Customer not found.", 404);
+      if (body.action === "block" || body.action === "unblock") {
+        db.query("UPDATE accounts SET status=? WHERE id=?").run(body.action === "block" ? "blocked" : "active", a.id);
+        if (body.action === "block") db.query("UPDATE sessions SET revoked=1 WHERE account_id=?").run(a.id);
+      } else if (body.action === "reset-code") {
+        const code = String(100000 + (randomBytes(2).readUInt16BE(0) % 900000));
+        db.query("UPDATE accounts SET reset_code_hash=?, reset_code_expires_at=? WHERE id=?").run(sha256(code), now() + 86400000, a.id);
+        audit("reset_code", a.contact);
+        return json({ ok: true, code, message: `Send this code to ${a.name} on WhatsApp. It works once, for 24 hours.` });
+      } else if (body.action === "extend") {
+        const row = db.query("SELECT * FROM license_keys WHERE account_id=? ORDER BY id DESC LIMIT 1").get(a.id);
+        if (!row) return fail("This customer has no key yet. Generate one first.");
+        const base = Math.max(now(), row.expires_at || now());
+        db.query("UPDATE license_keys SET status='active', expires_at=? WHERE id=?").run(row.duration_days ? base + (Number(body.days) || 30) * 86400000 : null, row.id);
+      } else if (body.action === "delete") {
+        for (const s of db.query("SELECT id FROM sources WHERE account_id=?").all(a.id)) db.query("DELETE FROM queue_items WHERE source_id=?").run(s.id);
+        db.query("DELETE FROM sources WHERE account_id=?").run(a.id);
+        db.query("DELETE FROM pages WHERE account_id=?").run(a.id);
+        db.query("DELETE FROM sessions WHERE account_id=?").run(a.id);
+        db.query("UPDATE license_keys SET account_id=NULL, status='blocked' WHERE account_id=?").run(a.id);
+        db.query("DELETE FROM accounts WHERE id=?").run(a.id);
+      } else return fail("Unknown action.");
+      audit(`customer_${body.action}`, a.contact);
+      return json({ ok: true });
+    }
+    if (path === "/api/admin/keys") {
+      if (req.method === "POST") {
+        if (body.action === "generate" || body.action === "import") {
+          // "import" lets the owner re-create a key she already sold from
+          // the Muse copy, so that customer keeps the same key.
+          const code = body.action === "import" ? String(body.code || "").trim().toUpperCase() : newKeyCode();
+          if (!/^ROZ-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) return fail("Key must look like ROZ-XXXX-XXXX-XXXX.");
+          if (db.query("SELECT id FROM license_keys WHERE code=?").get(code)) return fail("That key already exists on this server.");
+          const p = planOf(body.planKey);
+          const days = body.lifetime ? null : Math.max(1, Number(body.days) || p.defaultDays || 30);
+          db.query("INSERT INTO license_keys(code,plan_key,duration_days,note,created_at) VALUES(?,?,?,?,?)")
+            .run(code, p.key, days, String(body.note || "").slice(0, 200), now());
+          audit(body.action === "import" ? "key_imported" : "key_generated", `${p.key} · ${days ?? "lifetime"} days`);
+          return json({ ok: true, code });
+        }
+        const row = db.query("SELECT * FROM license_keys WHERE id=?").get(Number(body.id));
+        if (!row) return fail("Key not found.", 404);
+        if (body.action === "block") db.query("UPDATE license_keys SET status='blocked' WHERE id=?").run(row.id);
+        if (body.action === "unblock") db.query("UPDATE license_keys SET status=? WHERE id=?").run(row.account_id ? "active" : "unused", row.id);
+        audit(`key_${body.action}`, row.code.slice(-4));
+        return json({ ok: true });
+      }
+      return json({ keys: db.query(`SELECT k.*, a.name customer_name, a.contact customer_contact FROM license_keys k LEFT JOIN accounts a ON a.id=k.account_id ORDER BY k.id DESC LIMIT 500`).all() });
+    }
+    if (path === "/api/admin/settings" && req.method === "POST") {
+      if (body.brand) setSetting("brand", { ...brand(), ...body.brand });
+      if (Array.isArray(body.plans) && body.plans.length) setSetting("plans", body.plans);
+      if (typeof body.terms === "string") setSetting("terms", body.terms);
+      if (typeof body.privacy === "string") setSetting("privacy", body.privacy);
+      audit("settings_saved", "");
+      return json({ ok: true, brand: brand(), plans: plans() });
+    }
+  }
+  return fail("Not found.", 404);
+}
+
+// ---------------------------------------------------------------------------
+// Static website + server
+// ---------------------------------------------------------------------------
+const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".webmanifest": "application/manifest+json", ".json": "application/json", ".svg": "image/svg+xml" };
+Bun.serve({
+  port: PORT,
+  hostname: "0.0.0.0",
+  async fetch(req) {
+    const url = new URL(req.url);
+    if (url.pathname.startsWith("/api/")) {
+      try { return await api(req, url.pathname); }
+      catch (e) { console.error(e); return fail("Something went wrong on the server. Please try again.", 500); }
+    }
+    const clean = url.pathname === "/" ? "/index.html" : url.pathname.replace(/\.\.+/g, "");
+    const file = Bun.file(join("./public", clean));
+    if (await file.exists()) return new Response(file, { headers: { "content-type": TYPES[extname(clean)] || "application/octet-stream", "cache-control": clean.endsWith(".html") ? "no-cache" : "public, max-age=86400" } });
+    return new Response(Bun.file("./public/index.html"), { headers: { "content-type": TYPES[".html"], "cache-control": "no-cache" } });
+  },
+});
+console.log(`${brand().name} is running on port ${PORT}. Data folder: ${DATA_DIR}. Worker checks every 5 minutes.`);

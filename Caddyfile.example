@@ -1,0 +1,5 @@
+# Replace the domain. Caddy gets and renews the HTTPS certificate by itself.
+yourdomain.com {
+    reverse_proxy 127.0.0.1:8080
+    encode gzip
+}
