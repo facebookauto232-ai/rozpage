@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>RozPage</title>
+<meta name="theme-color" content="#1877f2">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<style>
+:root{--bg:#eaf1fc;--surface:#fff;--alt:#dbe8fb;--text:#0b1b33;--dim:#47617f;--border:#c3d5ef;--accent:#1877f2;--good:#128a43;--bad:#d92d20;--warn:#9a6508}
+@media(prefers-color-scheme:dark){:root{--bg:#081426;--surface:#10233d;--alt:#16304f;--text:#eef4fd;--dim:#9db8d6;--border:#274a75;--accent:#3d8bff;--good:#3ecf72;--bad:#ff6b5e;--warn:#f2b544}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:760px;margin:0 auto;padding:16px 14px 60px}
+.card{background:var(--surface);border-radius:16px;padding:16px;margin:0 0 14px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+h1{font-size:28px;margin:4px 0}h2{font-size:20px;margin:2px 0 8px}h3{margin:10px 0 6px}
+p,li{line-height:1.5}.dim{color:var(--dim)}.good{color:var(--good);font-weight:700}.bad{color:var(--bad);font-weight:700}.warn{color:var(--warn);font-weight:700}
+button,.btn{display:inline-block;border:0;border-radius:12px;padding:12px 16px;font-size:16px;font-weight:800;background:var(--alt);color:var(--text);cursor:pointer;text-decoration:none;text-align:center;min-height:48px}
+.primary{background:var(--accent);color:#fff}.green{background:#1fa855;color:#fff}.danger{background:var(--bad);color:#fff}.wide{width:100%;margin:6px 0}
+label{display:block;font-weight:700;margin:10px 0 4px}
+input,select,textarea{width:100%;padding:12px;border:1px solid var(--border);border-radius:12px;font-size:16px;background:var(--surface);color:var(--text)}
+input[type=checkbox]{width:24px;height:24px;vertical-align:middle}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.grow{flex:1}
+.plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.plan{background:var(--alt);border-radius:14px;padding:14px}.price{font-size:24px;font-weight:900}
+.pill{display:inline-block;background:var(--alt);border-radius:999px;padding:3px 10px;font-size:13px;font-weight:800}
+small{color:var(--dim)}pre{white-space:pre-wrap;background:var(--alt);padding:10px;border-radius:10px;overflow:auto}
+.tab.on{background:var(--accent);color:#fff}.note{background:var(--alt);border-radius:12px;padding:12px}
+.item{border-top:1px solid var(--border);padding:10px 0;word-break:break-word}
+</style>
+</head>
+<body>
+<main id="app"><p>Loading RozPage…</p></main>
+<script>
+const $=s=>document.querySelector(s), app=$("#app");
+let PUB=null, ME=null, VIEW="home", QUEUE_SOURCE=null, QUEUE=[];
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+async function api(path,body){
+  const r=await fetch(path,{method:body?"POST":"GET",headers:{"content-type":"application/json"},body:body?JSON.stringify(body):undefined});
+  const d=await r.json().catch(()=>({error:"Server did not answer. Try again."}));
+  if(!r.ok){const e=new Error(d.error||"Something went wrong.");e.data=d;e.status=r.status;throw e}
+  return d;
+}
+const wa=(msg)=>{const n=(PUB.brand.whatsapp||"").replace(/\D/g,"");return n?`https://wa.me/${n}?text=${encodeURIComponent(msg)}`:null};
+const money=p=>p.pricePkr?`Rs ${Number(p.pricePkr).toLocaleString("en-PK")}`:"Free";
+const when=t=>t?new Date(t).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"numeric",minute:"2-digit"}):"—";
+function deviceLabel(){const u=navigator.userAgent;const d=/android/i.test(u)?"Android phone":/iphone/i.test(u)?"iPhone":/windows/i.test(u)?"Windows computer":/mac/i.test(u)?"Mac":"Computer";const b=/edg\//i.test(u)?"Edge":/chrome/i.test(u)?"Chrome":/safari/i.test(u)?"Safari":"Browser";return d+" · "+b}
+function errBox(e){return e?`<p class="bad" role="alert">${esc(e.message||e)}</p>`:""}
+let FLASH="";
+function shell(inner){
+  const b=PUB.brand;
+  app.innerHTML=`
+  <div class="row"><div class="grow"><strong style="font-size:22px">${esc(b.name)}</strong><br><small>${esc(b.tagline)}</small></div>
+  ${ME?`<button onclick="go('app')">My App</button>${ME.account.role==="owner"?`<button class="primary" onclick="go('admin')">Admin</button>`:""}<button onclick="logout()">Log out</button>`
+      :`<button onclick="go('login')">Log in</button><button class="primary" onclick="go('signup')">Create account</button>`}
+  </div><div style="height:14px"></div>
+  ${FLASH?`<div class="card note">${esc(FLASH)}</div>`:""}${inner}
+  <p class="dim" style="text-align:center"><a href="#" onclick="go('terms');return false">Terms</a> · <a href="#" onclick="go('privacy');return false">Privacy</a>${b.supportEmail?` · ${esc(b.supportEmail)}`:""}</p>`;
+  FLASH="";
+}
+function go(v){VIEW=v;render();window.scrollTo(0,0)}
+async function boot(){
+  PUB=await api("/api/public");
+  document.title=PUB.brand.name;
+  try{ME=await api("/api/me")}catch{ME=null}
+  VIEW=ME?"app":(PUB.ownerExists?"home":"setup");
+  render();
+}
+async function render(){
+  if(VIEW==="terms"||VIEW==="privacy")return shell(`<div class="card"><pre>${esc(PUB[VIEW])}</pre><button class="wide" onclick="go(ME?'app':'home')">Back</button></div>`);
+  if(VIEW==="setup")return authForm("setup");
+  if(VIEW==="login")return authForm("login");
+  if(VIEW==="signup")return authForm("signup");
+  if(VIEW==="admin")return adminView();
+  if(VIEW==="app"&&ME)return appView();
+  return home();
+}
+function home(){
+  const b=PUB.brand;
+  shell(`
+  <div class="card"><h1>Your Facebook Pages, posted every day — by themselves.</h1>
+  <p>Connect each Page with its own token, give it your videos and your times, and ${esc(b.name)} schedules them on Facebook up to 25 days ahead. Close the app. The server keeps working.</p>
+  <ol><li>Tap a plan below — WhatsApp opens with that plan already written.</li>
+  <li>Pay the seller (or ask for the free trial). You get your personal key.</li>
+  <li>Come back here, create your account, enter the key once. Done.</li></ol>
+  <button class="primary wide" onclick="go('signup')">I have my key — create my account</button>
+  <button class="wide" onclick="go('login')">I already have an account — log in</button></div>
+  <div class="card"><h2>Plans</h2><p class="dim">Tap any plan below. WhatsApp will open with that plan already written.</p>
+  <div class="plans">${PUB.plans.map(p=>{const link=wa(`Assalam o Alaikum! I want the ${p.name} plan of ${b.name} (${money(p)}). Please send me payment details and my key.`);
+    return `<div class="plan"><h3>${esc(p.name)}</h3><div class="price">${money(p)}</div>
+    <p>${p.maxPages} Facebook Pages<br>${p.maxDevices} device${p.maxDevices>1?"s":""}<br>${p.defaultDays} days</p>
+    ${link?`<a class="btn green wide" target="_blank" rel="noopener" href="${link}">WhatsApp — ${esc(p.name)}</a>`:`<p class="dim">Contact the owner</p>`}</div>`}).join("")}</div>
+  <p class="dim">Only post videos that are yours, or videos you have permission to post. No app can guarantee Facebook will never restrict a Page.</p></div>`);
+}
+function authForm(kind,error,devices){
+  const titles={setup:"First time here — create the Owner (Admin) account",login:"Log in",signup:"Create your account"};
+  shell(`<div class="card"><h1>${titles[kind]}</h1>
+  ${kind==="setup"?`<p class="note">This screen appears only once, on a brand-new server. Use your own email or mobile and a strong new password. Never send this password to anyone — not even your developer.</p>`:""}
+  ${errBox(error)}
+  ${devices?`<p><strong>Remove one old device:</strong></p>${devices.map(d=>`<div class="item row"><span class="grow">${esc(d.deviceLabel||"Device")}<br><small>Last used ${when(d.lastSeenAt)}</small></span><button class="danger" onclick="submitAuth('${kind}',${d.id})">Remove &amp; log in</button></div>`).join("")}`:""}
+  <form onsubmit="submitAuth('${kind}');return false">
+  ${kind!=="login"?`<label>Your name</label><input id="f-name" autocomplete="name" required>`:""}
+  <label>Mobile number or email</label><input id="f-contact" autocomplete="username" required>
+  <label>Password</label><input id="f-password" type="password" autocomplete="${kind==="login"?"current-password":"new-password"}" required minlength="8">
+  ${kind==="login"?`<label><input type="checkbox" id="f-remember" checked> Remember me on this device</label>`:""}
+  <button class="primary wide" type="submit">${kind==="login"?"Log in":kind==="setup"?"Create Owner account":"Create account"}</button></form>
+  ${kind==="login"?`<button class="wide" onclick="resetView()">I forgot my password</button><button class="wide" onclick="go('signup')">New here? Create account</button>`:`<button class="wide" onclick="go('login')">I already have an account</button>`}
+  <button class="wide" onclick="go('home')">Back to plans</button></div>`);
+}
+async function submitAuth(kind,removeSessionId){
+  const body={contact:$("#f-contact").value,password:$("#f-password").value,deviceLabel:deviceLabel()};
+  if($("#f-name"))body.name=$("#f-name").value;
+  if($("#f-remember"))body.remember=$("#f-remember").checked;
+  if(removeSessionId)body.removeSessionId=removeSessionId;
+  try{
+    const path=kind==="setup"?"/api/setup-owner":kind==="login"?"/api/login":"/api/signup";
+    await api(path,body); ME=await api("/api/me"); PUB=await api("/api/public");
+    FLASH=kind==="setup"?"Owner account created. Open Admin to make license keys.":"Welcome!"; go(ME.account.role==="owner"&&kind==="setup"?"admin":"app");
+  }catch(e){authForm(kind,e,e.data&&e.data.devices)}
+}
+function resetView(error,msg){
+  shell(`<div class="card"><h1>Forgot password</h1><p>Ask the seller on WhatsApp for a 6-digit reset code. It works once, for 24 hours.</p>${errBox(error)}${msg?`<p class="good">${esc(msg)}</p>`:""}
+  <form onsubmit="submitReset();return false"><label>Mobile number or email</label><input id="r-contact" required>
+  <label>6-digit code from the seller</label><input id="r-code" inputmode="numeric" required>
+  <label>New password</label><input id="r-password" type="password" minlength="8" required>
+  <button class="primary wide">Change password</button></form><button class="wide" onclick="go('login')">Back to log in</button></div>`);
+}
+async function submitReset(){try{const d=await api("/api/reset-password",{contact:$("#r-contact").value,code:$("#r-code").value,password:$("#r-password").value});resetView(null,d.message)}catch(e){resetView(e)}}
+async function logout(){await api("/api/logout",{}).catch(()=>{});ME=null;go("home")}
+
+async function appView(){
+  const lic=ME.license;
+  if(lic.status!=="active"){
+    const link=wa(`Assalam o Alaikum! I made my ${PUB.brand.name} account (${ME.account.contact}). Please send my license key.`);
+    return shell(`<div class="card"><h1>One last step, ${esc(ME.account.name)}</h1>
+    <p>${lic.status==="expired"?"Your key has expired. Your Pages and queues are safe — renew to start posting again.":lic.status==="blocked"?"Your key is blocked. Contact the seller on WhatsApp.":"Enter the license key the seller sent you on WhatsApp. You type it once only — every device remembers it."}</p>
+    <div id="act-err"></div>
+    <form onsubmit="activate();return false"><label>License key (ROZ-XXXX-XXXX-XXXX)</label>
+    <input id="key" style="text-transform:uppercase" autocomplete="off" required>
+    <button class="primary wide">Activate my key</button></form>
+    ${link?`<a class="btn green wide" target="_blank" rel="noopener" href="${link}">I need a key — WhatsApp the seller</a>`:""}</div>`);
+  }
+  const w=await api("/api/workspace");
+  const pageName=id=>(w.pages.find(p=>p.id===id)||{}).label||"Page";
+  shell(`
+  <div class="card"><h1>Assalam o Alaikum, ${esc(ME.account.name)}</h1>
+  <p><span class="pill">${esc(lic.planName||"")} plan</span> <span class="pill">${lic.lifetime?"Lifetime":(lic.daysLeft??"")+" days left"}</span>
+  <span class="pill">${w.pages.length} / ${lic.maxPages>9999?"∞":lic.maxPages} Pages</span></p>
+  <p class="dim">The worker checks every 5 minutes, day and night. You can close this app.</p></div>
+
+  <div class="card"><h2>Step 1 — Your Facebook Pages</h2>
+  ${w.pages.map(p=>`<div class="item"><strong>${esc(p.label)}</strong> <span class="pill">${esc(p.page_id)}</span> <span class="pill">token ••••${esc(p.token_last4)}</span><br>
+    <span class="${p.last_test_status==="connected"?"good":p.last_test_status==="failed"?"bad":"warn"}">${esc(p.last_test_message||"Not tested yet")}</span>
+    <div class="row"><button onclick="testPage(${p.id})">Test connection</button><button class="danger" onclick="deletePage(${p.id})">Delete</button></div></div>`).join("")||`<p class="dim">No Page yet. Add Page 1 below.</p>`}
+  <div id="page-err"></div>
+  <label>Page name</label><input id="p-label" placeholder="Page 1 — Motivation">
+  <label>Page ID (numbers only)</label><input id="p-id" inputmode="numeric">
+  <label>Page access token</label><input id="p-token" type="password" autocomplete="off" placeholder="Paste the full token — it is encrypted and never shown again">
+  <button class="primary wide" onclick="savePage()">Save Page &amp; test token</button>
+  <p class="dim">Use a long-lasting Page token. A normal Graph API Explorer token lasts only 1–2 hours — scheduling will stop when it expires, and this screen will show Facebook's exact reason.</p></div>
+
+  <div class="card"><h2>Step 2 — Source &amp; posting plan</h2>
+  ${w.sources.map(s=>`<div class="item"><strong>${esc(pageName(s.page_row_id))}</strong> ← ${esc(s.account_name||s.input)}<br>
+    <span class="pill">${esc(s.platform)}</span> <span class="pill">${s.videos_per_day}/day at ${esc((s.times||[]).join(", "))}</span>
+    <span class="pill">${s.schedule_mode==="facebook"?"25-day Facebook scheduling":"Daily posting"}</span>
+    <span class="pill">${esc(s.status)}</span><br>
+    <small>Waiting ${s.counts.waiting||0} · Scheduled ${s.counts.scheduled||0} · Posted ${s.counts.posted||0} · Failed ${s.counts.failed||0}${s.nextAt?` · Next ${when(s.nextAt)}`:""}</small>
+    ${s.problem_message?`<p class="bad">${esc(s.problem_message)}</p>`:""}
+    <div class="row"><button class="primary" onclick="openQueue(${s.id})">Videos &amp; queue</button>
+    <button onclick="runNow(${s.id})">Schedule / post next batch now</button>
+    <button onclick="sourceStatus(${s.id},'${s.status==="paused"?"running":"paused"}')">${s.status==="paused"?"Resume":"Pause"}</button></div></div>`).join("")||`<p class="dim">No source yet.</p>`}
+  <div id="src-err"></div>
+  <label>Which Page?</label><select id="s-page">${w.pages.map(p=>`<option value="${p.id}">${esc(p.label)}</option>`).join("")}</select>
+  <label>Source link (your TikTok / YouTube / Instagram account)</label><input id="s-input" placeholder="https://www.tiktok.com/@youraccount">
+  <label>Source name (optional)</label><input id="s-name">
+  <label>Videos per day</label><select id="s-perday" onchange="drawTimes()"><option>1</option><option>2</option><option selected>3</option><option>4</option></select>
+  <div id="s-times"></div>
+  <label>Start date</label><input id="s-start" type="date" value="${new Date().toISOString().slice(0,10)}">
+  <label>Mode</label><select id="s-mode"><option value="facebook">Schedule on Facebook, 25 days ahead (best)</option><option value="daily">Server posts when the time comes</option></select>
+  <label>Fixed hashtags (optional)</label><input id="s-tags" placeholder="#motivation #pakistan">
+  <button class="primary wide" onclick="saveSource()">Save source &amp; plan</button>
+  <p class="dim">Honest note: this standalone package downloads TikTok video links you paste in Step 3 (and direct .mp4 links). Automatic TikTok/YouTube/Instagram profile scanning is not in this package yet.</p></div>
+  <div id="queue-box"></div>
+  <div class="card"><h2>Activity</h2>${w.activity.map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join("")||`<p class="dim">Nothing yet.</p>`}</div>`);
+  drawTimes();
+  if(QUEUE_SOURCE)openQueue(QUEUE_SOURCE,true);
+}
+function drawTimes(){
+  const n=Number($("#s-perday")?.value||3), d=["09:00","14:00","19:00","21:00"];
+  $("#s-times").innerHTML=Array.from({length:n},(_,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="s-time" value="${d[i]||"19:00"}">`).join("");
+}
+async function activate(){try{const d=await api("/api/activate",{code:$("#key").value});ME=await api("/api/me");FLASH=d.message;render()}catch(e){$("#act-err").innerHTML=errBox(e)}}
+async function savePage(){
+  try{const d=await api("/api/pages",{label:$("#p-label").value,pageId:$("#p-id").value,token:$("#p-token").value});
+  FLASH=d.test?d.test.message:"Page saved.";render()}catch(e){$("#page-err").innerHTML=errBox(e)}
+}
+async function testPage(id){const d=await api("/api/pages/test",{id});FLASH=d.message;render()}
+async function deletePage(id){if(confirm("Delete this Page, its source and queue? Videos already on Facebook stay on Facebook.")){await api("/api/pages/delete",{id});QUEUE_SOURCE=null;render()}}
+async function saveSource(){
+  try{const d=await api("/api/sources",{pageRowId:Number($("#s-page").value),input:$("#s-input").value,accountName:$("#s-name").value,
+    videosPerDay:Number($("#s-perday").value),times:[...document.querySelectorAll(".s-time")].map(x=>x.value),
+    startDate:$("#s-start").value,scheduleMode:$("#s-mode").value,fixedHashtags:$("#s-tags").value,
+    tzOffsetMinutes:-new Date().getTimezoneOffset(),safeMode:true});
+  QUEUE_SOURCE=d.source.id;FLASH=[d.warning,d.note].filter(Boolean).join(" ");render()}catch(e){$("#src-err").innerHTML=errBox(e)}
+}
+async function sourceStatus(id,status){await api("/api/sources/status",{id,status});render()}
+async function runNow(id){FLASH="Working… downloading and uploading can take a minute.";try{const d=await api("/api/queue/run",{sourceId:id});FLASH=d.message+(d.results?.length?" "+d.results.map(r=>r.ok?r.status+" ✓":("failed: "+(r.error||""))).join(" · "):"")}catch(e){FLASH=e.message}QUEUE_SOURCE=id;render()}
+async function openQueue(id,keep){
+  QUEUE_SOURCE=id;
+  const d=await api("/api/queue?sourceId="+id);QUEUE=d.items;
+  const box=$("#queue-box");if(!box)return;
+  box.innerHTML=`<div class="card"><h2>Step 3 — Videos for this source</h2>
+  <p class="dim">Paste TikTok video links, one per line. Duplicates are never added twice, and a posted video is never posted again.</p>
+  <div id="q-err"></div>
+  <textarea id="q-links" rows="6" placeholder="https://www.tiktok.com/@you/video/123…&#10;https://www.tiktok.com/@you/video/124…"></textarea>
+  <label><input type="checkbox" id="q-rights"> These are my own videos, or I have permission to post them.</label>
+  <button class="primary wide" onclick="addVideos(${id})">Add videos to queue</button>
+  ${QUEUE.map((q,i)=>`<div class="item"><strong>#${i+1}</strong> <span class="pill">${esc(q.status)}</span> <small>${when(q.scheduled_at)}</small><br>
+    <a href="${esc(q.video_url)}" target="_blank" rel="noopener">${esc(q.video_url.slice(0,90))}</a>
+    ${q.fb_link?`<br><a href="${esc(q.fb_link)}" target="_blank" rel="noopener">Open on Facebook</a>`:""}
+    ${q.error?`<p class="bad">${esc(q.error)}</p>`:""}
+    <label><input type="checkbox" ${q.selected?"checked":""} onchange="toggleVideo(${q.id},this.checked)"> Use this video</label>
+    ${q.status==="failed"?`<button onclick="retryVideo(${q.id})">Retry</button>`:""}
+    <details><summary>Caption</summary><textarea id="cap-${q.id}" rows="4">${esc(q.caption)}</textarea>
+    <button onclick="saveCaption(${q.id})">Save my caption</button><small> Empty = the app builds title + hashtags from the video's own caption.</small></details></div>`).join("")||`<p class="dim">Queue is empty.</p>`}</div>`;
+  if(!keep)box.scrollIntoView({behavior:"smooth"});
+}
+async function addVideos(id){try{const d=await api("/api/queue/add",{sourceId:id,links:$("#q-links").value,rights:$("#q-rights").checked});FLASH=d.message;render()}catch(e){$("#q-err").innerHTML=errBox(e)}}
+async function toggleVideo(id,selected){await api("/api/queue/update",{id,selected});render()}
+async function retryVideo(id){await api("/api/queue/update",{id,retry:true});render()}
+async function saveCaption(id){await api("/api/queue/update",{id,caption:$("#cap-"+id).value});FLASH="Caption saved. Automatic captions will not overwrite it.";render()}
+
+let ADMIN_TAB="dashboard";
+async function adminView(){
+  if(!ME||ME.account.role!=="owner")return go("app");
+  const tabs=[["dashboard","Dashboard"],["customers","Customers"],["keys","License Keys"],["settings","Brand & Prices"]];
+  let body="";
+  if(ADMIN_TAB==="dashboard"){const d=await api("/api/admin/dashboard");
+    body=`<div class="card"><h2>Your business</h2><div class="plans">
+    ${[["Customers",d.customers],["Active keys",d.activeKeys],["Unused keys",d.unusedKeys],["Pages",d.pages],["Scheduled",d.scheduled],["Posted",d.posted],["Waiting",d.waiting],["Failed",d.failed]].map(([k,v])=>`<div class="plan"><div class="price">${v}</div>${k}</div>`).join("")}</div>
+    <h3>Recent admin activity</h3>${d.audit.map(a=>`<div class="item"><small>${when(a.created_at)}</small> ${esc(a.action)} ${esc(a.detail)}</div>`).join("")||"<p class=dim>Nothing yet.</p>"}</div>`}
+  if(ADMIN_TAB==="customers"){const d=await api("/api/admin/customers");
+    body=`<div class="card"><h2>Customers</h2><p class="dim">You see counts only — never a customer's password or full Facebook token.</p><div id="a-msg"></div>
+    ${d.customers.map(c=>`<div class="item"><strong>${esc(c.name)}</strong> ${esc(c.contact)}<br>
+      <span class="pill">${esc(c.license.planName||"no key")} · ${esc(c.license.status)}${c.license.daysLeft!=null?` · ${c.license.daysLeft}d left`:""}</span>
+      <span class="pill">${c.pages} Pages</span><span class="pill">${c.devices} devices</span><span class="pill">${esc(c.status)}</span><br>
+      <small>Joined ${when(c.createdAt)} · Last login ${when(c.lastLoginAt)}</small>
+      <div class="row"><button onclick="custAction(${c.id},'extend')">+30 days</button>
+      <button onclick="custAction(${c.id},'reset-code')">Password reset code</button>
+      <button onclick="custAction(${c.id},'${c.status==="blocked"?"unblock":"block"}')">${c.status==="blocked"?"Unblock":"Block"}</button>
+      <button class="danger" onclick="if(confirm('Delete this customer and all their data?'))custAction(${c.id},'delete')">Delete</button></div></div>`).join("")||"<p class=dim>No customers yet. Share your link — plans open your WhatsApp.</p>"}</div>`}
+  if(ADMIN_TAB==="keys"){const d=await api("/api/admin/keys");
+    body=`<div class="card"><h2>Make a license key</h2><div id="a-msg"></div>
+    <label>Plan</label><select id="k-plan">${PUB.plans.map(p=>`<option value="${p.key}">${esc(p.name)} — ${money(p)} · ${p.maxPages} Pages</option>`).join("")}</select>
+    <label>Days</label><input id="k-days" type="number" value="30">
+    <label><input type="checkbox" id="k-life"> Lifetime key</label>
+    <label>Note (customer name / payment)</label><input id="k-note">
+    <button class="primary wide" onclick="makeKey()">Generate key</button>
+    <h3>Re-create a key you already sold</h3>
+    <p class="dim">Keys made in the Muse copy do not move by themselves. Paste one here with its plan, and that customer can use the same key on this server.</p>
+    <input id="k-import" placeholder="ROZ-XXXX-XXXX-XXXX" style="text-transform:uppercase">
+    <button class="wide" onclick="importKey()">Add this existing key</button></div>
+    <div class="card"><h2>All keys</h2>${d.keys.map(k=>`<div class="item"><strong>${esc(k.code)}</strong><br>
+      <span class="pill">${esc(k.plan_key)}</span><span class="pill">${esc(k.status)}</span><span class="pill">${k.duration_days?k.duration_days+" days":"Lifetime"}</span>
+      ${k.customer_name?`<span class="pill">${esc(k.customer_name)} · ${esc(k.customer_contact)}</span>`:""}<br><small>${esc(k.note)} ${k.expires_at?"· expires "+when(k.expires_at):""}</small>
+      <div class="row"><button onclick="navigator.clipboard&&navigator.clipboard.writeText('${esc(k.code)}')">Copy key</button>
+      <button onclick="keyAction(${k.id},'${k.status==="blocked"?"unblock":"block"}')">${k.status==="blocked"?"Unblock":"Block"}</button></div></div>`).join("")||"<p class=dim>No keys yet.</p>"}</div>`}
+  if(ADMIN_TAB==="settings"){const b=PUB.brand;
+    body=`<div class="card"><h2>Brand &amp; prices</h2><div id="a-msg"></div>
+    <label>App name</label><input id="b-name" value="${esc(b.name)}">
+    <label>Tagline</label><input id="b-tagline" value="${esc(b.tagline)}">
+    <label>WhatsApp number (with country code)</label><input id="b-wa" value="${esc(b.whatsapp)}">
+    <label>Support email</label><input id="b-email" value="${esc(b.supportEmail)}">
+    ${PUB.plans.map((p,i)=>`<h3>${esc(p.name)}</h3><div class="row">
+      <span class="grow"><label>Price Rs</label><input id="pl-price-${i}" type="number" value="${p.pricePkr}"></span>
+      <span class="grow"><label>Pages</label><input id="pl-pages-${i}" type="number" value="${p.maxPages}"></span>
+      <span class="grow"><label>Devices</label><input id="pl-dev-${i}" type="number" value="${p.maxDevices}"></span>
+      <span class="grow"><label>Days</label><input id="pl-days-${i}" type="number" value="${p.defaultDays}"></span></div>`).join("")}
+    <button class="primary wide" onclick="saveSettings()">Save settings</button></div>`}
+  shell(`<div class="row">${tabs.map(([k,l])=>`<button class="tab ${ADMIN_TAB===k?"on":""}" onclick="ADMIN_TAB='${k}';render()">${l}</button>`).join("")}</div><div style="height:12px"></div>${body}`);
+}
+async function custAction(id,action){try{const d=await api("/api/admin/customers/action",{id,action,days:30});
+  if(d.code){$("#a-msg").innerHTML=`<p class="note"><strong>Reset code: ${esc(d.code)}</strong><br>${esc(d.message)}</p>`;return}render()}catch(e){$("#a-msg").innerHTML=errBox(e)}}
+async function makeKey(){try{const d=await api("/api/admin/keys",{action:"generate",planKey:$("#k-plan").value,days:Number($("#k-days").value),lifetime:$("#k-life").checked,note:$("#k-note").value});
+  $("#a-msg").innerHTML=`<p class="note"><strong>New key: ${esc(d.code)}</strong><br>Send the customer this website link + this key on WhatsApp. <button onclick="navigator.clipboard&&navigator.clipboard.writeText('${esc(d.code)}')">Copy</button></p>`}catch(e){$("#a-msg").innerHTML=errBox(e)}}
+async function importKey(){try{const d=await api("/api/admin/keys",{action:"import",code:$("#k-import").value,planKey:$("#k-plan").value,days:Number($("#k-days").value),lifetime:$("#k-life").checked,note:$("#k-note").value});
+  FLASH="Existing key added: "+d.code;render()}catch(e){$("#a-msg").innerHTML=errBox(e)}}
+async function keyAction(id,action){await api("/api/admin/keys",{id,action});render()}
+async function saveSettings(){
+  const plans=PUB.plans.map((p,i)=>({...p,pricePkr:Number($("#pl-price-"+i).value),maxPages:Number($("#pl-pages-"+i).value),maxDevices:Number($("#pl-dev-"+i).value),defaultDays:Number($("#pl-days-"+i).value)}));
+  await api("/api/admin/settings",{brand:{name:$("#b-name").value,tagline:$("#b-tagline").value,whatsapp:$("#b-wa").value,supportEmail:$("#b-email").value},plans});
+  PUB=await api("/api/public");FLASH="Settings saved. The sales page shows the new prices now.";render();
+}
+boot().catch(e=>{app.innerHTML=`<div class="card"><h1>RozPage</h1><p class="bad">${esc(e.message)}</p><p>The server may still be starting. Wait a few seconds and refresh.</p></div>`});
+</script>
+</body>
+</html>
