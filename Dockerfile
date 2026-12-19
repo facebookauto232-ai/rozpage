@@ -7,5 +7,4 @@ ENV NODE_ENV=production
 ENV DATA_DIR=/data
 # Railway/Render set PORT themselves. The server reads process.env.PORT.
 EXPOSE 8080
-VOLUME ["/data"]
 CMD ["bun", "server.js"]
