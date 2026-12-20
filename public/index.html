@@ -184,7 +184,7 @@ async function appView(){
   </div>
 
   <div class="card"><h2>Step 2 — Your Pages, sources &amp; times</h2>
-  <div class="row">${[["all","All Pages",w.fbCounts.total],["running","Running",w.fbCounts.running],["paused","Paused",w.fbCounts.paused],["problem","Problem",w.fbCounts.problem],["disconnected","Disconnected",w.pages.filter(p=>p.connectionStatus==="disconnected").length]].map(([k,l,n])=>`<button class="tab ${FB_FILTER===k?"on":""}" onclick="FB_FILTER='${k}';FB_PAGE=1;render()">${l} (${n})</button>`).join("")}</div>
+  <div class="row">${[["all","All Pages",w.fbCounts.total],["running","Running",w.fbCounts.running],["paused","Paused",w.fbCounts.paused],["problem","Problem",w.fbCounts.problem],[["disconnected","Disconnected",w.pages.filter(p=>p.connectionStatus==="disconnected").length],["nosource","No source",w.pages.filter(p=>!fbSourceOf(w,p.id)).length],["lowqueue","Low queue",w.pages.filter(p=>{const x=fbSourceOf(w,p.id);return x&&((x.counts.waiting||0)+(x.counts.scheduled||0))<7}).length]]].map(([k,l,n])=>`<button class="tab ${FB_FILTER===k?"on":""}" onclick="FB_FILTER='${k}';FB_PAGE=1;render()">${l} (${n})</button>`).join("")}</div>
   <p class="dim">Waiting ${w.fbCounts.waiting} · Scheduled ${w.fbCounts.scheduled} · Posted ${w.fbCounts.posted} · Failed ${w.fbCounts.failed} videos</p>
   <input placeholder="Search Page name or Page ID…" value="${esc(FB_SEARCH)}" oninput="FB_SEARCH=this.value;FB_PAGE=1;render()">
   <details class="note"><summary><strong>Fast setup for many Pages</strong> — tap to open</summary>
@@ -195,7 +195,8 @@ async function appView(){
   <span class="grow"><label>Time 3</label><input type="time" id="bulk-t3" value="19:00"></span></div>
   <div class="row"><button class="grow" onclick="bulkPlan('save')">Apply plan to ticked Pages</button>
   <button class="green grow" onclick="bulkPlan('start')">Start ticked Pages</button>
-  <button class="grow" onclick="bulkPlan('pause')">Pause ticked Pages</button></div>
+  <button class="grow" onclick="bulkPlan('pause')">Pause ticked Pages</button>
+  <button class="grow" onclick="spreadTimes()">Spread times safely</button></div>
   <label>Bulk sources — one line per Page: Page name = source link</label>
   <textarea id="bulk-sources" rows="5" placeholder="Motivation Page = source link 1&#10;Funny Page = source link 2"></textarea>
   <div class="row"><button class="grow" onclick="bulkSources(false)">Check preview</button>
@@ -211,12 +212,14 @@ async function appView(){
 function fbSourceOf(w,pageId){return (w.sources||[]).find(x=>x.page_row_id===pageId)}
 function fbFiltered(w){
   return w.pages.filter(p=>{
-    if(FB_SEARCH&&!(p.label.toLowerCase().includes(FB_SEARCH.toLowerCase())||String(p.page_id).includes(FB_SEARCH)))return false;
     const src=fbSourceOf(w,p.id);
+    if(FB_SEARCH&&!((p.label+" "+p.page_id+" "+(p.fb_user_name||"")+" "+(src?src.platform+" "+src.input:"")).toLowerCase().includes(FB_SEARCH.toLowerCase())))return false;
     if(FB_FILTER==="running")return src&&src.status==="running";
     if(FB_FILTER==="paused")return src&&src.status==="paused";
     if(FB_FILTER==="problem")return p.last_test_status==="failed"||(src&&src.problem_message);
     if(FB_FILTER==="disconnected")return p.connectionStatus==="disconnected";
+    if(FB_FILTER==="nosource")return !src;
+    if(FB_FILTER==="lowqueue")return src&&((src.counts.waiting||0)+(src.counts.scheduled||0))<7;
     return true;
   });
 }
@@ -249,6 +252,7 @@ function fbPageCard(w,p){
   <button class="grow" onclick="openQueue(${src.id})">See Source Videos (${(src.counts.waiting||0)+(src.counts.scheduled||0)+(src.counts.posted||0)+(src.counts.failed||0)})</button>
   <button class="grow" onclick="scanSourceUi(${src.id})">🔎 Scan all short videos</button>`:""}
   <button class="grow" onclick="testPage(${p.id})">Test connection</button>
+  <button class="grow" onclick="pageInsights(${p.id})">Page insights</button>
   <button class="danger grow" onclick="deletePage(${p.id})">Remove Page</button></div></div>`;
 }
 function fbPagesHtml(w){
@@ -296,6 +300,12 @@ async function bulkPlan(action){
     times:[$("#bulk-t1").value,$("#bulk-t2").value,$("#bulk-t3").value]});FLASH=d.message;render()}
   catch(e){FLASH=e.message;render()}
 }
+async function spreadTimes(){
+ const ids=[...FB_SELECTED];if(!ids.length)return alert("Tick Pages first.");
+ try{const d=await api("/api/pages/spread-times",{pageIds:ids,videosPerDay:Number($("#bulk-perday").value)});alert(d.message);render();}
+ catch(e){alert(e.message||e)}
+}
+
 function bulkPreviewHtml(){
   const d=FB_BULK_PREVIEW;if(!d)return "";
   return `<p><span class="pill">Good ${d.summary.good}</span> <span class="pill">Duplicate ${d.summary.duplicate}</span> <span class="pill">Bad ${d.summary.bad}</span></p>
@@ -369,6 +379,12 @@ async function openQueue(id,keep){
   <button class="grow" ${d.page>=d.pages?"disabled":""} onclick="queuePage(${id},${d.page+1})">Next 50 →</button></div></div>`;
   if(!keep)box.scrollIntoView({behavior:"smooth"});
 }
+async function pageInsights(id){
+ try{const d=await api("/api/pages/insights",{id});
+  alert(d.ok?`${d.page}\nFollowers: ${d.followers??"not available"}\nFans: ${d.fans??"not available"}\nTalking about: ${d.talkingAbout??"not available"}\n\n${d.note}`:`${d.message}\n\n${d.note}`);}
+ catch(e){alert(e.message||e)}
+}
+
 async function addVideos(id){try{const d=await api("/api/queue/add",{sourceId:id,links:$("#q-links").value,rights:$("#q-rights").checked});FLASH=d.message;render()}catch(e){$("#q-err").innerHTML=errBox(e)}}
 async function toggleVideo(id,selected){await api("/api/queue/update",{id,selected});render()}
 async function retryVideo(id){await api("/api/queue/update",{id,retry:true});render()}
@@ -381,7 +397,10 @@ async function adminView(){
   let body="";
   if(ADMIN_TAB==="dashboard"){const d=await api("/api/admin/dashboard");
     body=`<div class="card"><h2>Your business</h2><div class="plans">
-    ${[["Customers",d.customers],["Active keys",d.activeKeys],["Unused keys",d.unusedKeys],["Pages",d.pages],["Scheduled",d.scheduled],["Posted",d.posted],["Waiting",d.waiting],["Failed",d.failed]].map(([k,v])=>`<div class="plan"><div class="price">${v}</div>${k}</div>`).join("")}</div>
+    ${[["Customers",d.customers],["Active keys",d.activeKeys],["Unused keys",d.unusedKeys],["Pages",d.pages],["Scheduled",d.scheduled],["Posted",d.posted],["Waiting",d.waiting],["Failed",d.failed],["Expiring in 7 days",d.expiring7||0],["Active customers 7d",d.activeCustomers7||0],["Blocked",d.blockedCustomers||0]].map(([k,v])=>`<div class="plan"><div class="price">${v}</div>${k}</div>`).join("")}</div>
+    <p class="${d.metaConfigured?"good":"warn"}">${d.metaConfigured?"Meta app setup is saved.":"Meta app setup is NOT saved yet — Connect Facebook ID will not work for customers until Admin → Facebook Setup is completed and Meta App Review passes."}</p>
+    <p class="dim">Worker last check: ${d.workerLastAt?when(d.workerLastAt):"not yet"} · Plans active: ${(d.planBreakdown||[]).map(x=>`${esc(x.plan)} ${x.n}`).join(" · ")||"none"}</p>
+    ${d.recentFailures&&d.recentFailures.length?`<h3>Recent failures</h3>${d.recentFailures.map(f=>`<div class="item"><strong>${esc(f.page)}</strong><br><small>${when(f.updated_at)} — ${esc(f.error||"")}</small></div>`).join("")}`:""}`
     <h3>Recent admin activity</h3>${d.audit.map(a=>`<div class="item"><small>${when(a.created_at)}</small> ${esc(a.action)} ${esc(a.detail)}</div>`).join("")||"<p class=dim>Nothing yet.</p>"}</div>`}
   if(ADMIN_TAB==="customers"){const d=await api("/api/admin/customers");
     body=`<div class="card"><h2>Customers</h2><p class="dim">You see counts only — never a customer's password or secret connection data.</p><div id="a-msg"></div>
@@ -473,16 +492,33 @@ function moduleTabs(){const tabs=[["home","🏠 Dashboard"],["facebook","📘 Fa
  <p class="dim" style="margin:8px 0 0">RozPage is only for Facebook Pages: connect Facebook IDs, give every Page its own source and times, and videos upload automatically.</p></div>`;}
 function setModule(m){MODULE=m;VIEW="app";render();window.scrollTo(0,0)}
 async function overviewView(){
- const o=await api("/api/overview");const c=o.counts;
+ const o=await api("/api/overview");const c=o.counts,a=o.analytics||{best:[],needsAttention:[],daily:[],totals:{}},safe=o.safeMode||{warnings:[]};
  const card=(n,l,m)=>`<button class="plan grow" onclick="setModule('${m}')"><div class="price">${n}</div>${l}</button>`;
- shell(moduleTabs()+`<div class="card"><h1>Your dashboard</h1><p class="dim">Tap any box to open it.</p>
+ const maxDaily=Math.max(1,...(a.daily||[]).map(d=>d.posted+d.failed));
+ shell(moduleTabs()+`<div class="card"><h1>Your dashboard</h1><p class="dim">Tap any box to open it. Worker checks every 5 minutes${o.worker&&o.worker.lastAt?` · last check ${when(o.worker.lastAt)}`:""} · auto-retry ON · daily source rescan ON.</p>
  <div class="row">${card(c.pages,"Facebook Pages","facebook")}${card(c.facebookIds,"Facebook IDs","facebook")}${card(c.problems,"Problems","history")}</div>
  <p><span class="pill">Running ${c.running}</span> <span class="pill">Paused ${c.paused}</span>
- <span class="pill">Scheduled ${c.scheduled}</span> <span class="pill">Posted ${c.posted}</span> <span class="pill">Failed ${c.failed}</span></p>
- <div class="row"><a class="btn grow" href="/api/export.csv">⬇ Export Pages CSV</a><button class="grow" onclick="installHelp()">📱 Install App</button></div></div>
- <div class="card"><h2>Best Pages</h2>${o.best.length?o.best.map(b=>`<div class="item row"><span class="grow">${esc(b.name)}</span><span class="pill">${b.posted} posted/scheduled</span></div>`).join(""):'<p class="dim">Connect a Facebook ID to see Best Pages.</p>'}</div>
+ <span class="pill">Waiting ${c.waiting||0}</span> <span class="pill">Scheduled ${c.scheduled}</span> <span class="pill">Posted ${c.posted}</span> <span class="pill">Failed ${c.failed}</span></p>
+ <div class="row"><a class="btn grow" href="/api/export.csv">⬇ Pages CSV</a><a class="btn grow" href="/api/export-queue.csv">⬇ Queue CSV</a><a class="btn grow" href="/api/export-analytics.csv">⬇ Analytics CSV</a><button class="grow" onclick="installHelp()">📱 Install App</button></div></div>
+ <div class="card"><h2>Safe Mode check</h2>
+ ${safe.warnings&&safe.warnings.length?safe.warnings.slice(0,20).map(w=>`<div class="item"><span class="pill">${esc(w.level)}</span> <strong>${esc(w.page)}</strong><br>${esc(w.message)}</div>`).join(""):'<p class="good">No Safe Mode warnings. Times, sources and duplicates look clean.</p>'}
+ <p class="dim">${esc(safe.note||"")}</p>
+ <div class="row"><button class="grow" onclick="queueBulk('retry-failed')">Retry all failed</button><button class="grow" onclick="queueBulk('shuffle')">Shuffle waiting videos</button><button class="grow" onclick="queueBulk('pause-all')">Pause all</button><button class="green grow" onclick="queueBulk('resume-all')">Resume all</button></div>
+ <div id="queue-bulk-msg"></div></div>
+ <div class="card"><h2>Best Pages (last 28 days, app records)</h2>
+ <p class="dim">${esc(a.note||"")}</p>
+ ${a.best&&a.best.length?a.best.map((b,i)=>`<div class="item"><strong>#${i+1} ${esc(b.name)}</strong> <span class="pill">Health ${b.health}/100</span><br>
+ <small>Posted 28d ${b.postedRecent} · Scheduled ${b.scheduled} · Waiting ${b.waiting} · Failed ${b.failed} · Success ${b.successRate==null?"—":b.successRate+"%"} · Queue cover ${b.daysCover} days${b.nextAt?` · Next ${when(b.nextAt)}`:""}</small></div>`).join(""):'<p class="dim">Connect a Facebook ID to see Best Pages.</p>'}
+ ${a.needsAttention&&a.needsAttention.length?`<h3>Needs attention</h3>${a.needsAttention.map(b=>`<div class="item"><strong>${esc(b.name)}</strong> <span class="pill">Health ${b.health}/100</span><br><small>${b.source?`${esc(b.source.platform)} · ${esc(b.source.status)} · queue cover ${b.daysCover} days`:"No source yet"} · Failed ${b.failed}</small></div>`).join("")}`:""}
+ <h3>Last 14 days activity</h3><div style="display:flex;align-items:flex-end;gap:3px;height:70px">${(a.daily||[]).slice(-14).map(d=>`<div title="${d.date}: ${d.posted} posted, ${d.failed} failed" style="flex:1;background:var(--accent,#1877f2);min-height:3px;height:${Math.max(4,Math.round((d.posted+d.failed)*60/maxDaily))}px;border-radius:3px 3px 0 0"></div>`).join("")}</div>
+ <p class="dim">Bars show posted + failed per day from RozPage records.</p></div>
  <div class="card"><h2>Coming up (schedule calendar)</h2>${o.calendar.length?o.calendar.map(x=>`<div class="item">${when(x.at)} — ${esc(x.name)} <span class="pill">${esc(x.status)}</span></div>`).join(""):'<p class="dim">Nothing scheduled yet.</p>'}</div>
- <div class="card"><h2>Recent activity</h2>${o.activity.length?o.activity.map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join(""):'<p class="dim">No activity yet.</p>'}</div>`);
+ <div class="card"><h2>Recent activity</h2>${o.activity.length?o.activity.map(x=>`<div class="item"><small>${when(x.created_at)}</small><br>${esc(x.message)}</div>`).join(""):'<p class="dim">No activity yet.</p>'}</div>`);
+}
+async function queueBulk(action){
+ if(action==="pause-all"&&!confirm("Pause all running Pages?"))return;
+ try{const d=await api("/api/queue/bulk",{action});const el=$("#queue-bulk-msg");if(el)el.innerHTML=`<p class="good">${esc(d.message)}</p>`;setTimeout(render,700);}
+ catch(e){const el=$("#queue-bulk-msg");if(el)el.innerHTML=`<p class="bad">${esc(e.message||e)}</p>`;}
 }
 function installHelp(){alert("Install RozPage:\n\nAndroid: open this link in Chrome → 3 dots → Install app / Add to Home screen.\n\niPhone: open in Safari → Share → Add to Home Screen.\n\nInstall does not work inside another app's browser.")}
 async function historyView(){

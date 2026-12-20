@@ -348,6 +348,12 @@ addColumn("sources", "scan_skipped_long", "scan_skipped_long INTEGER NOT NULL DE
 addColumn("sources", "scan_error", "scan_error TEXT");
 addColumn("sources", "scan_at", "scan_at INTEGER");
 addColumn("queue_items", "thumbnail_url", "thumbnail_url TEXT");
+addColumn("queue_items", "attempts", "attempts INTEGER NOT NULL DEFAULT 0");
+addColumn("queue_items", "next_attempt_at", "next_attempt_at INTEGER");
+addColumn("queue_items", "priority", "priority INTEGER NOT NULL DEFAULT 0");
+addColumn("sources", "auto_rescan", "auto_rescan INTEGER NOT NULL DEFAULT 1");
+db.exec("CREATE INDEX IF NOT EXISTS idx_queue_retry ON queue_items(status,next_attempt_at);");
+db.exec("CREATE INDEX IF NOT EXISTS idx_queue_priority ON queue_items(source_id,priority,id);");
 const SCAN_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36";
 async function scanFetch(url, init = {}, tries = 3) {
   let last;
@@ -679,13 +685,15 @@ async function processItem(itemId, mode) {
   try {
     const when = mode === "schedule" ? item.scheduled_at : null;
     const r = await uploadToFacebook(page, item, source, when);
-    db.query("UPDATE queue_items SET status=?, fb_video_id=?, fb_link=?, caption=?, error=NULL, updated_at=? WHERE id=?")
+    db.query("UPDATE queue_items SET status=?, fb_video_id=?, fb_link=?, caption=?, error=NULL, attempts=0, next_attempt_at=NULL, updated_at=? WHERE id=?")
       .run(r.scheduled ? "scheduled" : "posted", r.fbVideoId, r.fbLink, r.caption, now(), item.id);
     logActivity(source.account_id, r.scheduled ? "scheduled" : "posted", `${page.label}: video ${r.scheduled ? "scheduled on Facebook" : "posted"} (${r.fbLink})`);
     return { ok: true, status: r.scheduled ? "scheduled" : "posted", fbLink: r.fbLink };
   } catch (e) {
     const message = String(e.message || e).slice(0, 600);
-    db.query("UPDATE queue_items SET status='failed', error=?, updated_at=? WHERE id=?").run(message, now(), item.id);
+    const attempts=(item.attempts||0)+1;
+    const retryAt=(!isRestriction(message)&&attempts<3)?now()+[3600000,14400000,43200000][attempts-1]:null;
+    db.query("UPDATE queue_items SET status='failed', error=?, attempts=?, next_attempt_at=?, updated_at=? WHERE id=?").run(message, attempts, retryAt, now(), item.id);
     if (source.safe_mode && isRestriction(message)) {
       db.query("UPDATE sources SET status='paused', problem_message=?, updated_at=? WHERE id=?")
         .run(`Safe Mode paused this source. ${message} Check Page Quality in Meta Business Suite before you resume.`, now(), source.id);
@@ -854,7 +862,16 @@ async function workerTick() {
   if (workerRunning) return;
   workerRunning = true;
   try {
-    db.query("UPDATE queue_items SET status='waiting' WHERE status='working' AND updated_at < ?").run(now() - 15 * 60000);
+    setSetting("worker_last_at", now());
+    const stuck=db.query("UPDATE queue_items SET status='waiting' WHERE status='working' AND updated_at < ?").run(now() - 15 * 60000);
+    if(stuck.changes) console.log(`Worker recovered ${stuck.changes} stuck item(s).`);
+    const retry=db.query(`UPDATE queue_items SET status='waiting', error=NULL, next_attempt_at=NULL, updated_at=?
+      WHERE status='failed' AND next_attempt_at IS NOT NULL AND next_attempt_at<=? AND attempts<3`).run(now(),now());
+    if(retry.changes) console.log(`Worker auto-retry queued ${retry.changes} item(s).`);
+    const stale=db.query(`SELECT * FROM sources WHERE status='running' AND auto_rescan=1
+      AND platform IN ('youtube','tiktok','instagram') AND (scan_at IS NULL OR scan_at<?)
+      AND COALESCE(scan_status,'idle')<>'scanning' ORDER BY COALESCE(scan_at,0) LIMIT 2`).all(now()-86400000);
+    for(const src of stale){ if(!scanningNow.has(src.id)) scanSource(src).catch(()=>{}); }
     const due = db.query(`SELECT q.id FROM queue_items q JOIN sources s ON s.id=q.source_id
       WHERE q.status='waiting' AND q.selected=1 AND s.status='running' AND q.scheduled_at IS NOT NULL AND q.scheduled_at <= ?
       ORDER BY q.scheduled_at LIMIT 8`).all(now());
@@ -876,7 +893,7 @@ setTimeout(workerTick, 15000);
 // ---------------------------------------------------------------------------
 function reslot(source) {
   const times = JSON.parse(source.times || '["19:00"]').slice(0, Math.max(1, source.videos_per_day));
-  const items = db.query("SELECT * FROM queue_items WHERE source_id=? AND selected=1 AND status IN ('waiting','failed') ORDER BY id").all(source.id);
+  const items = db.query("SELECT * FROM queue_items WHERE source_id=? AND selected=1 AND status IN ('waiting','failed') ORDER BY priority DESC, id").all(source.id);
   const [y, m, d] = source.start_date.split("-").map(Number);
   let slot = 0;
   const taken = new Set(db.query("SELECT scheduled_at FROM queue_items WHERE source_id=? AND status IN ('scheduled','posted') AND scheduled_at IS NOT NULL").all(source.id).map((r) => r.scheduled_at));
@@ -1081,8 +1098,65 @@ function creatorView(c){return{...c,ready:["own","permission"].includes(c.permis
  fbSearchUrl:`https://www.facebook.com/search/top?q=${encodeURIComponent(c.name+" "+c.handle)}`,
  permissionEn:`Assalam o Alaikum! I love your videos. Can I repost your short videos on my Facebook Page with full credit to you? I will add your name and link in every post. Please reply yes if allowed. Thank you!`,
  permissionEs:`¡Hola! Me encantan tus videos. ¿Puedo volver a publicar tus videos cortos en mi página de Facebook con todo el crédito para ti? Pondré tu nombre y enlace en cada publicación. Por favor responde sí si está permitido. ¡Gracias!`};}
+function csvCell(v){return `"${String(v??"").replace(/"/g,'""')}"`}
+function analyticsFor(account,days=28){
+ const since=now()-days*86400000;
+ const pages=db.query("SELECT * FROM pages WHERE account_id=? ORDER BY label").all(account.id);
+ const rows=pages.map(p=>{
+  const src=db.query("SELECT * FROM sources WHERE account_id=? AND page_row_id=? ORDER BY id LIMIT 1").get(account.id,p.id);
+  const q=src?db.query(`SELECT
+   SUM(CASE WHEN status='posted' THEN 1 ELSE 0 END) posted,
+   SUM(CASE WHEN status='scheduled' THEN 1 ELSE 0 END) scheduled,
+   SUM(CASE WHEN status='waiting' AND selected=1 THEN 1 ELSE 0 END) waiting,
+   SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) failed,
+   SUM(CASE WHEN status='posted' AND updated_at>=? THEN 1 ELSE 0 END) postedRecent,
+   SUM(CASE WHEN status='failed' AND updated_at>=? THEN 1 ELSE 0 END) failedRecent,
+   MIN(CASE WHEN status IN('waiting','scheduled') AND scheduled_at>? THEN scheduled_at END) nextAt,
+   MAX(CASE WHEN status='posted' THEN updated_at END) lastPostedAt
+   FROM queue_items WHERE source_id=?`).get(since,since,now(),src.id):{};
+  const posted=q.posted||0,failed=q.failed||0,waiting=q.waiting||0,perDay=src?.videos_per_day||0;
+  const done=posted+failed, success=done?Math.round(posted*100/done):null;
+  const daysCover=perDay?Math.floor((waiting+(q.scheduled||0))/perDay):0;
+  let health=100; if(!src)health-=45; if(p.connection_status==="disconnected")health-=45;
+  if(src?.status==="paused")health-=15; if(failed)health-=Math.min(30,failed*5);
+  if(src&&daysCover<3)health-=20; else if(src&&daysCover<7)health-=10;
+  return {pageId:p.id,name:p.label,facebookId:p.fb_user_name||"ID not recorded",connection:p.connection_status||"connected",
+   source:src?{id:src.id,platform:src.platform,input:src.input,status:src.status,videosPerDay:perDay,times:JSON.parse(src.times||"[]"),scanStatus:src.scan_status,scanFound:src.scan_found,scanAt:src.scan_at,autoRescan:!!src.auto_rescan}:null,
+   posted,scheduled:q.scheduled||0,waiting,failed,postedRecent:q.postedRecent||0,failedRecent:q.failedRecent||0,
+   successRate:success,daysCover,nextAt:q.nextAt||null,lastPostedAt:q.lastPostedAt||null,health:Math.max(0,health)};
+ });
+ const daily=[]; for(let i=days-1;i>=0;i--){const start=now()-(i+1)*86400000,end=now()-i*86400000;
+  const r=db.query(`SELECT SUM(CASE WHEN q.status='posted' AND q.updated_at>=? AND q.updated_at<? THEN 1 ELSE 0 END) posted,
+   SUM(CASE WHEN q.status='failed' AND q.updated_at>=? AND q.updated_at<? THEN 1 ELSE 0 END) failed
+   FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=?`).get(start,end,start,end,account.id);
+  daily.push({date:new Date(end).toISOString().slice(0,10),posted:r.posted||0,failed:r.failed||0});}
+ return {days,note:"App-record analytics only. Facebook reach/views need Meta insights permission and are not invented here.",
+  totals:{pages:rows.length,posted:rows.reduce((n,r)=>n+r.posted,0),scheduled:rows.reduce((n,r)=>n+r.scheduled,0),
+   waiting:rows.reduce((n,r)=>n+r.waiting,0),failed:rows.reduce((n,r)=>n+r.failed,0),
+   postedRecent:rows.reduce((n,r)=>n+r.postedRecent,0),failedRecent:rows.reduce((n,r)=>n+r.failedRecent,0)},
+  best:[...rows].sort((a,b)=>(b.postedRecent-a.postedRecent)||(b.health-a.health)).slice(0,10),
+  needsAttention:rows.filter(r=>r.health<80).sort((a,b)=>a.health-b.health).slice(0,20),pages:rows,daily};
+}
+function safeModeFor(account){
+ const warnings=[]; const sources=db.query(`SELECT s.*,p.label page_name FROM sources s JOIN pages p ON p.id=s.page_row_id WHERE s.account_id=?`).all(account.id);
+ const byInput=new Map();
+ for(const s of sources){byInput.set(s.input,(byInput.get(s.input)||[]).concat(s));
+  const times=JSON.parse(s.times||"[]").map(t=>{const[h,m]=t.split(":").map(Number);return h*60+m}).sort((a,b)=>a-b);
+  if(times.some((v,i)=>i&&v-times[i-1]<120))warnings.push({level:"high",page:s.page_name,message:"Posting times are less than 2 hours apart. Space them out."});
+  if(s.status==="running"&&!db.query("SELECT COUNT(*) n FROM queue_items WHERE source_id=? AND selected=1 AND status IN('waiting','scheduled')").get(s.id).n)
+   warnings.push({level:"medium",page:s.page_name,message:"Running but queue is empty. Scan source or add videos."});
+ }
+ for(const [input,list] of byInput) if(list.length>1)warnings.push({level:"high",page:list.map(x=>x.page_name).join(", "),message:`Same source feeds ${list.length} Pages. Repeated videos can look like reused content.`});
+ const dup=db.query(`SELECT q.video_url,COUNT(DISTINCT s.page_row_id) pages FROM queue_items q JOIN sources s ON s.id=q.source_id
+  WHERE s.account_id=? AND q.status IN('waiting','scheduled','posted') GROUP BY q.video_url HAVING pages>1 ORDER BY pages DESC LIMIT 20`).all(account.id);
+ for(const d of dup)warnings.push({level:"high",page:`${d.pages} Pages`,message:`Same video is queued/posted on ${d.pages} Pages: ${d.video_url.slice(0,120)}`});
+ const noSource=db.query(`SELECT p.label FROM pages p LEFT JOIN sources s ON s.page_row_id=p.id AND s.account_id=p.account_id WHERE p.account_id=? AND s.id IS NULL`).all(account.id);
+ for(const p of noSource)warnings.push({level:"medium",page:p.label,message:"No source connected yet."});
+ return {safeMode:true,warnings,duplicateVideos:dup.length,sharedSources:[...byInput.values()].filter(x=>x.length>1).length,
+  note:"Safe Mode lowers risk; no app can guarantee Facebook will never restrict a Page. Post only your own or permitted videos."};
+}
 async function moduleApi(req,path,body,account,ownerOnly){
- const isMod=path==="/api/overview"||path==="/api/export.csv";
+ const isMod=["/api/overview","/api/export.csv","/api/analytics","/api/safe-mode","/api/calendar","/api/export-queue.csv","/api/export-history.csv","/api/export-analytics.csv","/api/queue/bulk","/api/pages/spread-times"].includes(path);
  if(!isMod)return null;
  if(path==="/api/admin/ai"){
   if(!ownerOnly())return fail("Only the owner can open Admin.",403);
@@ -1109,13 +1183,70 @@ async function moduleApi(req,path,body,account,ownerOnly){
    posted:db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='posted'").get(account.id).n};
   const best=db.query(`SELECT p.label name,COUNT(q.id) posted FROM pages p LEFT JOIN sources s ON s.page_row_id=p.id LEFT JOIN queue_items q ON q.source_id=s.id AND q.status IN('posted','scheduled') WHERE p.account_id=? GROUP BY p.id ORDER BY posted DESC LIMIT 5`).all(account.id);
   const calendar=db.query(`SELECT q.scheduled_at at,p.label name,q.status FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id WHERE s.account_id=? AND q.scheduled_at>? ORDER BY q.scheduled_at LIMIT 30`).all(account.id,now()-86400000);
-  return json({counts,best,calendar,
+  counts.waiting=db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='waiting' AND q.selected=1").get(account.id).n;
+  const analytics=analyticsFor(account,28), safe=safeModeFor(account);
+  return json({counts,best:analytics.best,calendar,analytics,safeMode:safe,
+   worker:{lastAt:getSetting("worker_last_at",null),everyMinutes:5,autoRetry:true,autoRescanDaily:true},
    activity:db.query("SELECT * FROM activity_log WHERE account_id=? ORDER BY id DESC LIMIT 20").all(account.id)});
  }
  if(path==="/api/export.csv"){
   const rows=db.query("SELECT label,page_id,fb_user_name,connection_status FROM pages WHERE account_id=?").all(account.id);
   const csv="Page,Page ID,Facebook ID,Status\n"+rows.map(r=>[r.label,r.page_id,r.fb_user_name||"",r.connection_status].map(v=>`"${String(v).replace(/"/g,'""')}"`).join(",")).join("\n");
   return new Response(csv,{headers:{"content-type":"text/csv","content-disposition":"attachment; filename=rozpage-pages.csv"}});
+ }
+ if(path==="/api/analytics")return json(analyticsFor(account,[7,28].includes(Number(q.get("days")))?Number(q.get("days")):28));
+ if(path==="/api/safe-mode")return json(safeModeFor(account));
+ if(path==="/api/calendar"){
+  const days=Math.min(31,Math.max(1,Number(q.get("days")||14)));
+  const rows=db.query(`SELECT q.id,q.title,q.status,q.scheduled_at at,p.label page,s.platform FROM queue_items q
+   JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id
+   WHERE s.account_id=? AND q.scheduled_at>=? AND q.scheduled_at<? AND q.status IN('waiting','scheduled')
+   ORDER BY q.scheduled_at LIMIT 1000`).all(account.id,now()-86400000,now()+days*86400000);
+  const grouped={}; for(const r of rows){const d=new Date(r.at).toISOString().slice(0,10);(grouped[d] ||= []).push(r)}
+  return json({days,total:rows.length,grouped,items:rows});
+ }
+ if(path==="/api/export-queue.csv"||path==="/api/export-history.csv"){
+  const rows=db.query(`SELECT p.label page,s.platform,q.title,q.video_url,q.status,q.scheduled_at,q.fb_link,q.error,q.attempts,q.updated_at
+   FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id WHERE s.account_id=?
+   ORDER BY q.scheduled_at DESC LIMIT 10000`).all(account.id);
+  const csv="Page,Platform,Title,Video URL,Status,Scheduled,Fecebook link,Error,Attempts,Updated\n".replace("Fecebook","Facebook")+
+   rows.map(r=>[r.page,r.platform,r.title,r.video_url,r.status,r.scheduled_at?new Date(r.scheduled_at).toISOString():"",r.fb_link||"",r.error||"",r.attempts||0,new Date(r.updated_at).toISOString()].map(csvCell).join(",")).join("\n");
+  return new Response(csv,{headers:{"content-type":"text/csv","content-disposition":"attachment; filename=rozpage-queue.csv"}});
+ }
+ if(path==="/api/export-analytics.csv"){
+  const a=analyticsFor(account,28);
+  const csv="Page,Facebook ID,Connection,Source platform,Status,Videos/day,Posted,Scheduled,Waiting,Failed,Success %,Days cover,Health\n"+
+   a.pages.map(r=>[r.name,r.facebookId,r.connection,r.source?.platform||"",r.source?.status||"no source",r.source?.videosPerDay||0,r.posted,r.scheduled,r.waiting,r.failed,r.successRate??"",r.daysCover,r.health].map(csvCell).join(",")).join("\n");
+  return new Response(csv,{headers:{"content-type":"text/csv","content-disposition":"attachment; filename=rozpage-analytics.csv"}});
+ }
+ if(path==="/api/queue/bulk"&&req.method==="POST"){
+  const action=body.action; let changed=0;
+  const mine="source_id IN (SELECT id FROM sources WHERE account_id=?)";
+  if(action==="retry-failed")changed=db.query(`UPDATE queue_items SET status='waiting',error=NULL,attempts=0,next_attempt_at=NULL,updated_at=? WHERE ${mine} AND status='failed'`).run(now(),account.id).changes;
+  else if(action==="clear-failed")changed=db.query(`DELETE FROM queue_items WHERE ${mine} AND status='failed'`).run(account.id).changes;
+  else if(action==="pause-all")changed=db.query("UPDATE sources SET status='paused',updated_at=? WHERE account_id=? AND status='running'").run(now(),account.id).changes;
+  else if(action==="resume-all")changed=db.query("UPDATE sources SET status='running',problem_message=NULL,updated_at=? WHERE account_id=? AND status='paused'").run(now(),account.id).changes;
+  else if(action==="shuffle"){
+   const rows=db.query(`SELECT q.id FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='waiting' AND q.selected=1`).all(account.id);
+   for(const r of rows){db.query("UPDATE queue_items SET priority=?,updated_at=? WHERE id=?").run(Math.floor(Math.random()*1000000),now(),r.id);changed++;}
+  } else if(action==="selected-first"){
+   changed=db.query(`UPDATE queue_items SET priority=priority+1000000,updated_at=? WHERE ${mine} AND status='waiting' AND selected=1`).run(now(),account.id).changes;
+  } else return fail("Unknown queue action.");
+  for(const src of db.query("SELECT * FROM sources WHERE account_id=?").all(account.id))reslot(src);
+  logActivity(account.id,"queue",`Queue tool: ${action} (${changed} changed).`);
+  return json({ok:true,changed,message:`Done: ${changed} item(s) changed.`});
+ }
+ if(path==="/api/pages/spread-times"&&req.method==="POST"){
+  const ids=[...new Set((Array.isArray(body.pageIds)?body.pageIds:[]).map(Number))].slice(0,1000);
+  if(!ids.length)return fail("Tick Pages first, then tap Spread times.");
+  const perDay=Math.min(3,Math.max(1,Number(body.videosPerDay)||3)); let done=0;
+  ids.forEach((id,index)=>{const page=ownPage(account,id);if(!page)return;
+   const src=db.query("SELECT * FROM sources WHERE account_id=? AND page_row_id=? ORDER BY id LIMIT 1").get(account.id,page.id);if(!src)return;
+   const base=[9*60,14*60,19*60].slice(0,perDay);
+   const times=base.map(m=>{const x=(m+(index%50)*2)%1440;return `${String(Math.floor(x/60)).padStart(2,"0")}:${String(x%60).padStart(2,"0")}`});
+   db.query("UPDATE sources SET videos_per_day=?,times=?,updated_at=? WHERE id=?").run(perDay,JSON.stringify(times),now(),src.id);
+   reslot(db.query("SELECT * FROM sources WHERE id=?").get(src.id));done++;});
+  return json({ok:true,done,message:`Safe spread times set for ${done} Page(s). Pages will not all post in the same minute.`});
  }
  // Research
  if(path==="/api/research/meta")return json({categories:RESEARCH_CATEGORIES,languages:RESEARCH_LANGUAGES,ai:aiConfig(),
@@ -1656,7 +1787,9 @@ async function api(req, path) {
     } else {
       if (typeof body.selected === "boolean") db.query("UPDATE tiktok_queue SET selected=?, updated_at=? WHERE id=?").run(body.selected ? 1 : 0, now(), item.id);
       if (typeof body.caption === "string") db.query("UPDATE tiktok_queue SET caption=?, updated_at=? WHERE id=?").run(body.caption.slice(0, 2200), now(), item.id);
-      if (body.retry && item.status === "failed") {
+      if (body.moveFront) db.query("UPDATE queue_items SET priority=priority+1000000, updated_at=? WHERE id=?").run(now(), item.id);
+    if (body.retry && item.status === "failed") db.query("UPDATE queue_items SET attempts=0, next_attempt_at=NULL WHERE id=?").run(item.id);
+    if (body.retry && item.status === "failed") {
         if (item.publish_id) return fail("TikTok already started this post, so RozPage will not start it again. Check the TikTok account first.");
         db.query("UPDATE tiktok_queue SET status='waiting', error=NULL, next_attempt_at=NULL, updated_at=? WHERE id=?").run(now(), item.id);
       }
@@ -1793,6 +1926,19 @@ async function api(req, path) {
     }
     return json({ ok: true, applied, rows, summary,
       message: `${applied} Page source(s) saved. ${summary.duplicate} duplicate line(s) skipped, ${summary.bad} bad line(s) skipped.${shared.length ? " Warning: one source now feeds many Pages." : ""}` });
+  }
+  if (path === "/api/pages/insights" && req.method === "POST") {
+    const p = ownPage(account, body.id); if (!p) return fail("Page not found.", 404);
+    try {
+      const token = decryptToken(p.token_enc);
+      const d = await graphJson(`${GRAPH}/${encodeURIComponent(p.page_id)}?fields=id,name,category,fan_count,followers_count,talking_about_count,were_here_count`,
+        { headers: { authorization: `Bearer ${token}` } });
+      return json({ ok:true, page:d.name||p.label, category:d.category||p.category||null,
+        followers:d.followers_count??null, fans:d.fan_count??null,
+        talkingAbout:d.talking_about_count??null, wereHere:d.were_here_count??null,
+        note:"Live numbers from Facebook for this Page. Reach/views need extra Meta insights permission; RozPage does not invent them." });
+    } catch(e){ return json({ok:false,message:String(e.message||e).slice(0,400),
+      note:"Facebook did not return insights for this Page. App-record analytics on Dashboard still work."}); }
   }
   if (path === "/api/pages/test" && req.method === "POST") {
     const p = ownPage(account, body.id); if (!p) return fail("Page not found.", 404);
@@ -1932,6 +2078,13 @@ async function api(req, path) {
       waiting: db.query("SELECT COUNT(*) n FROM queue_items WHERE status='waiting'").get().n,
       failed: db.query("SELECT COUNT(*) n FROM queue_items WHERE status='failed'").get().n,
       audit: db.query("SELECT * FROM admin_audit ORDER BY id DESC LIMIT 50").all(),
+      workerLastAt:getSetting("worker_last_at",null),
+      expiring7:db.query("SELECT COUNT(*) n FROM license_keys WHERE status='active' AND expires_at IS NOT NULL AND expires_at<?").get(now()+7*86400000).n,
+      blockedCustomers:db.query("SELECT COUNT(*) n FROM accounts WHERE role='customer' AND status='blocked'").get().n,
+      activeCustomers7:db.query("SELECT COUNT(*) n FROM accounts WHERE role='customer' AND last_login_at>?").get(now()-7*86400000).n,
+      planBreakdown:db.query("SELECT plan_key plan,COUNT(*) n FROM license_keys WHERE status='active' GROUP BY plan_key").all(),
+      recentFailures:db.query(`SELECT p.label page,q.error,q.updated_at FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id WHERE q.status='failed' ORDER BY q.updated_at DESC LIMIT 10`).all(),
+      metaConfigured:!!getSetting("facebook_app",null),
     });
     if (path === "/api/admin/customers") return json({ customers: db.query("SELECT * FROM accounts WHERE role='customer' ORDER BY id DESC").all().map((a) => ({
       ...publicAccount(a), license: licenseFor(a),
