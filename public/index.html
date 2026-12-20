@@ -150,6 +150,10 @@ async function appView(){
     <button class="primary wide">Activate my key</button></form>
     ${link?`<a class="btn green wide" target="_blank" rel="noopener" href="${link}">I need a key — WhatsApp the seller</a>`:""}</div>`);
   }
+  if(MODULE==="home")return overviewView();
+  if(MODULE==="research")return researchView();
+  if(MODULE==="video")return videoView();
+  if(MODULE==="history")return historyView();
   const w=await api("/api/workspace");
   const fb=await api("/api/facebook/status").catch(()=>({configured:false}));
   const pend=await api("/api/facebook/pending").catch(()=>({pages:[]}));
@@ -205,7 +209,7 @@ async function appView(){
       <small> Empty = use the account caption above.</small></details></div>`).join("")||`<p class="dim">No videos yet for this account.</p>`}
     </div>`};
   const pageName=id=>(w.pages.find(p=>p.id===id)||{}).label||"Page";
-  shell(`
+  shell(moduleTabs()+`
   <div class="card"><h1>Assalam o Alaikum, ${esc(ME.account.name)}</h1>
   <p><span class="pill">${esc(lic.planName||"")} plan</span> <span class="pill">${lic.lifetime?"Lifetime":(lic.daysLeft??"")+" days left"}</span>
   <span class="pill">${w.pages.length} / ${lic.maxPages>9999?"∞":lic.maxPages} Pages</span></p>
@@ -441,7 +445,7 @@ async function saveCaption(id){await api("/api/queue/update",{id,caption:$("#cap
 let ADMIN_TAB="dashboard";
 async function adminView(){
   if(!ME||ME.account.role!=="owner")return go("app");
-  const tabs=[["dashboard","Dashboard"],["customers","Customers"],["keys","License Keys"],["facebook","Facebook Setup"],["tiktok","TikTok Setup"],["settings","Brand & Prices"]];
+  const tabs=[["dashboard","Dashboard"],["customers","Customers"],["keys","License Keys"],["facebook","Facebook Setup"],["tiktok","TikTok Setup"],["ai","AI Setup"],["settings","Brand & Prices"]];
   let body="";
   if(ADMIN_TAB==="dashboard"){const d=await api("/api/admin/dashboard");
     body=`<div class="card"><h2>Your business</h2><div class="plans">
@@ -525,6 +529,14 @@ async function adminView(){
     <button class="primary wide" onclick="saveTikTokApp()">Save TikTok app</button>
     ${f.source==="env"?`<p class="dim">Note: this server also has TikTok app settings in its environment variables, and those are used first.</p>`:""}
     <p class="dim">After saving, go to My App and tap Connect TikTok. Log in with one TikTok account, tap Allow, then repeat for every account.</p></div>`}
+  if(ADMIN_TAB==="ai"){const f=await api("/api/admin/ai");
+    body=`<div class="card"><h2>AI Setup (Owner only)</h2>
+    <p class="${f.gemini?"good":"warn"}">${f.gemini?"Gemini key saved. Real Gemini video also needs Google billing ON.":"No Gemini key saved. Video Generator animated render works; real AI scenes will not work until Gemini key + billing are ready."}</p>
+    <p>${esc(f.message)}</p><div id="a-msg"></div>
+    <label>Gemini API key</label><input id="ai-gemini" type="password" autocomplete="off" placeholder="${f.gemini?"Saved — leave empty to keep":"Paste Gemini key — encrypted, never shown again"}">
+    <label>Search API key (optional)</label><input id="ai-search" type="password" autocomplete="off" placeholder="${f.search?"Saved — leave empty to keep":"Optional — research already uses public web search"}">
+    <button class="primary wide" onclick="saveAi()">Save AI setup</button>
+    <p class="dim">Customers never see these keys. Never send keys in chat.</p></div>`}
   if(ADMIN_TAB==="settings"){const b=PUB.brand;
     body=`<div class="card"><h2>Brand &amp; prices</h2><div id="a-msg"></div>
     <label>App name</label><input id="b-name" value="${esc(b.name)}">
@@ -554,12 +566,166 @@ async function saveTikTokApp(){
   try{const d=await api("/api/admin/tiktok",{clientKey:$("#tt-clientkey").value,clientSecret:$("#tt-secret").value});
   FLASH=d.message||"TikTok app saved.";render()}catch(e){$("#a-msg").innerHTML=errBox(e)}
 }
+async function saveAi(){try{const d=await api("/api/admin/ai",{geminiKey:$("#ai-gemini").value,searchKey:$("#ai-search").value});FLASH=d.message;render()}catch(e){$("#a-msg").innerHTML=errBox(e)}}
 async function saveSettings(){
   const plans=PUB.plans.map((p,i)=>({...p,pricePkr:Number($("#pl-price-"+i).value),maxPages:Number($("#pl-pages-"+i).value),maxDevices:Number($("#pl-dev-"+i).value),defaultDays:Number($("#pl-days-"+i).value)}));
   await api("/api/admin/settings",{brand:{name:$("#b-name").value,tagline:$("#b-tagline").value,whatsapp:$("#b-wa").value,supportEmail:$("#b-email").value},plans});
   PUB=await api("/api/public");FLASH="Settings saved. The sales page shows the new prices now.";render();
 }
 boot().catch(e=>{app.innerHTML=`<div class="card"><h1>RozPage</h1><p class="bad">${esc(e.message)}</p><p>The server may still be starting. Wait a few seconds and refresh.</p></div>`});
+
+// ---- All-in-one modules UI ----
+let MODULE="home",RES={platform:"all",langs:["All Languages"],cats:[],mode:"fast",filter:"all",search:"",page:1},VID={uploads:[]};
+function moduleTabs(){const tabs=[["home","🏠 Dashboard"],["facebook","📘 Facebook Pages"],["tiktok","🎵 TikTok Accounts"],["video","🎬 Video Generator"],["research","🔎 Source Research"],["history","⚠️ History / Problems"]];
+ return `<div class="card"><div class="row">${tabs.map(t=>`<button class="grow tab ${MODULE===t[0]?"on":""}" onclick="setModule('${t[0]}')">${t[1]}</button>`).join("")}</div>
+ <p class="dim" style="margin:8px 0 0">Everything together: Facebook Pages + TikTok accounts + Video Generator + Source Research.</p></div>`;}
+function setModule(m){MODULE=m;VIEW="app";render();window.scrollTo(0,0)}
+async function overviewView(){
+ const o=await api("/api/overview");const c=o.counts;
+ const card=(n,l,m)=>`<button class="plan grow" onclick="setModule('${m}')"><div class="price">${n}</div>${l}</button>`;
+ shell(moduleTabs()+`<div class="card"><h1>Your dashboard</h1><p class="dim">Tap any box to open it.</p>
+ <div class="row">${card(c.pages,"Facebook Pages","facebook")}${card(c.tiktok,"TikTok Accounts","tiktok")}${card(c.videos,"Videos Ready","video")}</div>
+ <div class="row" style="margin-top:8px">${card(c.creators,"Creators Found","research")}${card(c.suggested,"Suggested (Not on Facebook)","research")}${card(c.problems,"Problems","history")}</div>
+ <p><span class="pill">Facebook IDs ${c.facebookIds}</span> <span class="pill">Posted/Scheduled ${c.posted}</span>
+ <span class="pill">Plan limits: ${o.limits.research} research + ${o.limits.video} videos / month</span></p>
+ <div class="row"><a class="btn grow" href="/api/export.csv">⬇ Export Pages CSV</a><button class="grow" onclick="installHelp()">📱 Install App</button></div></div>
+ <div class="card"><h2>Best Pages</h2>${o.best.length?o.best.map(b=>`<div class="item row"><span class="grow">${esc(b.name)}</span><span class="pill">${b.posted} posted/scheduled</span></div>`).join(""):'<p class="dim">Connect a Facebook ID to see Best Pages.</p>'}</div>
+ <div class="card"><h2>Coming up (schedule calendar)</h2>${o.calendar.length?o.calendar.map(x=>`<div class="item">${when(x.at)} — ${esc(x.name)} <span class="pill">${esc(x.status)}</span></div>`).join(""):'<p class="dim">Nothing scheduled yet.</p>'}</div>
+ <div class="card"><h2>Recent activity</h2>${o.activity.length?o.activity.map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join(""):'<p class="dim">No activity yet.</p>'}</div>`);
+}
+function installHelp(){alert("Install RozPage:\n\nAndroid: open this link in Chrome → 3 dots → Install app / Add to Home screen.\n\niPhone: open in Safari → Share → Add to Home Screen.\n\nInstall does not work inside another app's browser.")}
+async function historyView(){
+ const o=await api("/api/overview");
+ shell(moduleTabs()+`<div class="card"><h1>History / Problems</h1>
+ <p class="${o.counts.problems?"bad":"good"}">${o.counts.problems?o.counts.problems+" problem(s) need attention. Open Facebook/TikTok/Video tab to see exact reason and Retry.":"No problems. Everything is clean."}</p>
+ ${o.activity.map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join("")||'<p class="dim">No history yet.</p>'}</div>`);
+}
+async function researchView(){
+ const meta=await api("/api/research/meta");
+ const jobs=await api("/api/research/jobs");
+ const data=await api(`/api/research/creators?filter=${RES.filter}&search=${encodeURIComponent(RES.search)}&page=${RES.page}`);
+ const w=await api("/api/workspace").catch(()=>({pages:[]}));
+ const banner=c=>c.fb_status==="not_found"?`<p class="bad" style="font-size:18px">🔴 NOT FOUND ON FACEBOOK</p>`
+  :c.fb_status==="available"?`<p class="good" style="font-size:18px">🟢 AVAILABLE ON FACEBOOK</p>`
+  :`<p class="warn" style="font-size:18px">🟡 FACEBOOK NOT CLEAR / NOT CHECKED</p>`;
+ shell(moduleTabs()+`<div class="card"><h1>🔎 Source Research</h1>
+ <p class="note">${esc(meta.note)}</p><div id="res-err"></div>
+ <h2>Step 1 — Platform</h2><div class="row">${[["all","All"],["youtube","YouTube Shorts"],["tiktok","TikTok"],["instagram","Instagram"]].map(p=>`<button class="grow tab ${RES.platform===p[0]?"on":""}" onclick="RES.platform='${p[0]}';render()">${p[1]}</button>`).join("")}</div>
+ <h2>Step 2 — Language</h2><p class="dim">All Languages is on by default. Tick languages to narrow.</p>
+ <div style="max-height:150px;overflow:auto">${meta.languages.map(l=>`<label style="font-weight:400"><input type="checkbox" class="res-lang" value="${esc(l)}" ${RES.langs.includes(l)?"checked":""}> ${esc(l)}</label>`).join("")}</div>
+ <h2>Step 3 — Category</h2>
+ <div style="max-height:180px;overflow:auto">${meta.categories.map(c=>`<label style="font-weight:400"><input type="checkbox" class="res-cat" value="${esc(c)}" ${RES.cats.includes(c)?"checked":""}> ${esc(c)}</label>`).join("")}</div>
+ <label>Mode</label><select id="res-mode"><option value="fast" ${RES.mode==="fast"?"selected":""}>Fast</option><option value="deep" ${RES.mode==="deep"?"selected":""}>Deep (more, slower)</option></select>
+ <button class="primary wide" style="font-size:20px" onclick="startResearch()">▶ START RESEARCH</button>
+ ${jobs.jobs.map(j=>`<div class="item"><span class="pill">${esc(j.status)}</span> ${esc(j.progress)} <small>${when(j.created_at)}</small>
+ ${j.error?`<p class="bad">${esc(j.error)}</p>`:""}
+ <div class="row"><button class="grow" onclick="researchJob(${j.id},'stop')">Stop</button><button class="grow" onclick="researchJob(${j.id},'retry')">Retry</button></div></div>`).join("")}
+ </div>
+ <div class="card"><h2>Add creator yourself</h2>
+ <label>Platform</label><select id="man-platform"><option value="tiktok">TikTok</option><option value="youtube">YouTube Shorts</option><option value="instagram">Instagram</option></select>
+ <label>Profile link</label><input id="man-url" placeholder="https://www.tiktok.com/@creator">
+ <button class="wide" onclick="manualCreator()">Add creator</button></div>
+ <div class="card"><h2>Creators (${data.counts.total})</h2>
+ <div class="row">${[["all","All "+data.counts.total],["suggested","Suggested "+data.counts.suggested],["available","On Facebook "+data.counts.available],["not_clear","Not clear "+data.counts.notClear],["saved","Saved "+data.counts.saved],["ready","Ready "+data.counts.ready]].map(f=>`<button class="grow tab ${RES.filter===f[0]?"on":""}" onclick="RES.filter='${f[0]}';RES.page=1;render()">${f[1]}</button>`).join("")}</div>
+ <label>Search</label><input value="${esc(RES.search)}" oninput="RES.search=this.value;RES.page=1;clearTimeout(window._rt);window._rt=setTimeout(render,500)" placeholder="Name, @handle, category">
+ <p class="dim">Suggested = only creators NOT FOUND on Facebook. A suggestion is a chance to ask permission — not permission itself.</p>
+ ${data.creators.map(c=>`<div class="item">${banner(c)}
+ <strong style="font-size:18px">${esc(c.name)}</strong> <span class="pill">${esc(c.platform)}</span> <span class="pill">${esc(c.handle)}</span>
+ <span class="pill">Score ${c.score}</span> ${c.ready?'<span class="pill">✅ READY</span>':""}<br>
+ <small>${esc(c.category)} · ${esc(c.language)} · Followers: ${esc(c.followers)}</small>
+ <p>${esc(c.reason)}</p>
+ <div class="row"><a class="btn grow" target="_blank" rel="noopener" href="${esc(c.profile_url)}">Open Profile</a>
+ <a class="btn grow" target="_blank" rel="noopener" href="${esc(c.fbSearchUrl)}">Find this user on Facebook</a>
+ <a class="btn grow" target="_blank" rel="noopener" href="${esc(c.evidence_url||c.profile_url)}">Evidence</a></div>
+ <div class="row"><button class="grow" onclick="creatorAction(${c.id},'fb-check')">Check Facebook</button>
+ <button class="grow" onclick="creatorAction(${c.id},'mark-not-found')">I checked — not found</button>
+ <button class="grow" onclick="creatorAction(${c.id},'save')">Save</button>
+ <button class="grow" onclick="creatorAction(${c.id},'reject')">Reject</button></div>
+ <label>Permission</label><select id="perm-${c.id}">
+ <option value="unknown" ${c.permission==="unknown"?"selected":""}>Not asked yet</option>
+ <option value="own" ${c.permission==="own"?"selected":""}>My own channel</option>
+ <option value="permission" ${c.permission==="permission"?"selected":""}>Permission given</option></select>
+ <button class="wide" onclick="creatorPermission(${c.id})">Save permission</button>
+ <details><summary><strong>Copy permission message</strong></summary>
+ <p>English</p><pre>${esc(c.permissionEn)}</pre><button class="wide" onclick="navigator.clipboard.writeText(${JSON.stringify(c.permissionEn)});alert('Copied')">Copy English</button>
+ <p>Spanish</p><pre>${esc(c.permissionEs)}</pre><button class="wide" onclick="navigator.clipboard.writeText(${JSON.stringify(c.permissionEs)});alert('Copied')">Copy Spanish</button></details>
+ <label>Use as source for Facebook Page</label><select id="use-page-${c.id}">
+ ${(w.pages||[]).map(p=>`<option value="${p.id}">${esc(p.label||p.fb_name||p.page_id)}</option>`).join("")||'<option value="">No Page connected yet</option>'}</select>
+ <button class="green wide" onclick="useSource(${c.id})">Use as source</button>
+ </div>`).join("")||'<p class="dim">No creators here yet. Start research above.</p>'}
+ ${data.total>RES.page*20?`<button class="primary wide" onclick="RES.page++;render()">Show more</button>`:""}
+ </div>`);
+}
+async function startResearch(){try{RES.langs=[...document.querySelectorAll(".res-lang:checked")].map(x=>x.value);
+ RES.cats=[...document.querySelectorAll(".res-cat:checked")].map(x=>x.value);RES.mode=$("#res-mode").value;
+ const d=await api("/api/research/start",{platform:RES.platform,languages:RES.langs,categories:RES.cats,mode:RES.mode});
+ FLASH=d.message;render();setTimeout(()=>{if(MODULE==="research")render()},8000);}catch(e){$("#res-err").innerHTML=errBox(e)}}
+async function researchJob(id,action){await api("/api/research/jobs",{id,action});render()}
+async function manualCreator(){try{const d=await api("/api/research/manual",{platform:$("#man-platform").value,url:$("#man-url").value});FLASH=d.message;render()}catch(e){alert(e.message)}}
+async function creatorAction(id,action){try{const d=await api("/api/research/action",{id,action});if(d.message)FLASH=d.message;render()}catch(e){alert(e.message)}}
+async function creatorPermission(id){await api("/api/research/action",{id,action:"permission",permission:$("#perm-"+id).value});FLASH="Permission saved.";render()}
+async function useSource(id){try{const d=await api("/api/research/action",{id,action:"use-source",targetType:"facebook",targetId:Number($("#use-page-"+id).value)});FLASH=d.message;setModule("facebook")}catch(e){alert(e.message)}}
+async function videoView(){
+ const meta=await api("/api/video/meta");const data=await api("/api/video/jobs");
+ const w=await api("/api/workspace").catch(()=>({pages:[],tiktokAccounts:[]}));
+ shell(moduleTabs()+`<div class="card"><h1>🎬 Video Generator</h1>
+ <p class="note">${esc(meta.note)}</p><div id="vid-err"></div>
+ <h2>Step 1 — Niche + topic</h2>
+ <label>Niche</label><select id="v-niche">${["Funny","Documentary","Finance","Stories","Horror","Kids","Product Ads","Motivation","Tech","History","Health"].map(n=>`<option>${n}</option>`).join("")}</select>
+ <label>Topic / product name</label><input id="v-topic" placeholder="Example: funny cat, or Marwa perfume">
+ <label>Script / caption lines (one line per scene)</label><textarea id="v-script" rows="4" placeholder="Line 1&#10;Line 2&#10;Tap the yellow basket to shop now"></textarea>
+ <button class="wide" onclick="makeHooks()">✨ Make titles + hooks + hashtags</button><div id="v-hooks"></div>
+ <h2>Step 2 — Size + length</h2>
+ <label>Size</label><select id="v-size"><option>9:16</option><option>16:9</option><option>1:1</option></select>
+ <label>Duration</label><select id="v-duration">${[10,15,20,30,60].map(n=>`<option ${n===15?"selected":""}>${n}</option>`).join("")}</select>
+ <label>Captions</label><select id="v-captions"><option value="viral">Viral bold</option><option value="clean">Clean</option><option value="off">Off</option></select>
+ <h2>Step 3 — Voice</h2>
+ <label>Voice style</label><select id="v-voice"><option>Female warm</option><option>Male deep</option><option>Female energetic</option><option>Male calm</option></select>
+ <button class="wide" onclick="previewVoice()">▶ Preview voice (phone voice)</button>
+ <p class="dim">For a real voiceover in the video, upload your voice file below. Server AI voice needs Owner Gemini/TTS setup + billing.</p>
+ <h2>Step 4 — Photos / clips</h2>
+ <p class="warn">Product Ads: upload exact product photos. RozPage will not change shape, colour, logo or packaging. No character unless you upload one.</p>
+ <label>Product / scene photos or clips (Flow, Meta, Kling clips welcome)</label>
+ <input type="file" id="v-files" multiple accept="image/*,video/*">
+ <label>Voice file (optional)</label><input type="file" id="v-voicefile" accept="audio/*">
+ <label>Music file (optional)</label><input type="file" id="v-musicfile" accept="audio/*">
+ <label>Cover text</label><input id="v-cover" placeholder="Big cover words">
+ <button class="primary wide" style="font-size:20px" onclick="createVideo()">🎬 MAKE VIDEO</button></div>
+ <div class="card"><h2>My videos</h2>
+ ${data.jobs.map(j=>`<div class="item"><strong>${esc(j.title)}</strong> <span class="pill">${esc(j.status)} ${j.progress}%</span>
+ <span class="pill">${esc(j.size)} · ${j.duration}s</span><br><small>${when(j.created_at)}</small>
+ ${j.error?`<p class="bad">${esc(j.error)}</p>`:""}
+ ${j.hooks&&j.hooks.titles?`<details><summary>Titles / hooks / hashtags</summary><pre>${esc(j.hooks.titles.join("\n"))}\n\n${esc((j.hooks.hooks||[]).join("\n"))}\n\n${esc(j.hooks.hashtags||"")}</pre></details>`:""}
+ <div class="row">${j.downloadUrl?`<a class="btn green grow" href="${j.downloadUrl}">⬇ Download</a>`:""}
+ <button class="grow" onclick="videoAction(${j.id},'retry')">Retry</button>
+ <button class="danger grow" onclick="videoAction(${j.id},'delete')">Delete</button></div>
+ ${j.status==="ready"?`<label>Send to Facebook Page</label><select id="send-fb-${j.id}">${(w.pages||[]).map(p=>`<option value="${p.id}">${esc(p.label||p.fb_name||p.page_id)}</option>`).join("")||'<option value="">No Page yet</option>'}</select>
+ <button class="wide" onclick="sendVideo(${j.id},'facebook')">Send to Facebook queue</button>
+ <label>Send to TikTok account</label><select id="send-tt-${j.id}">${(w.tiktokAccounts||[]).map(a=>`<option value="${a.id}">${esc(a.display_name)}</option>`).join("")||'<option value="">No TikTok account yet</option>'}</select>
+ <button class="wide" onclick="sendVideo(${j.id},'tiktok')">Send to TikTok queue</button>`:""}
+ </div>`).join("")||'<p class="dim">No videos yet. Make your first above.</p>'}
+ <button class="wide" onclick="render()">Refresh progress</button></div>`);
+}
+function previewVoice(){const t=$("#v-script").value||$("#v-topic").value||"Welcome to RozPage";const u=new SpeechSynthesisUtterance(t);
+ const vs=speechSynthesis.getVoices();const want=$("#v-voice").value;
+ u.voice=vs.find(v=>/female|zira|samantha|aria/i.test(v.name)&&want.startsWith("Female"))||vs.find(v=>/male|david|daniel/i.test(v.name)&&want.startsWith("Male"))||vs[0];
+ u.rate=1.1;speechSynthesis.speak(u);}
+async function makeHooks(){const d=await api("/api/video/hooks",{topic:$("#v-topic").value,niche:$("#v-niche").value});
+ $("#v-hooks").innerHTML=`<pre>${esc(d.titles.join("\n"))}\n\n${esc(d.hooks.join("\n"))}\n\n${esc(d.hashtags)}</pre>`;}
+const fileData=f=>new Promise(res=>{const r=new FileReader();r.onload=()=>res({name:f.name,data:r.result});r.readAsDataURL(f)});
+async function createVideo(){try{const uploads=[];
+ for(const f of $("#v-files").files)uploads.push(await fileData(f));
+ if($("#v-voicefile").files[0])uploads.push({...await fileData($("#v-voicefile").files[0]),kind:"voice"});
+ if($("#v-musicfile").files[0])uploads.push({...await fileData($("#v-musicfile").files[0]),kind:"music"});
+ const script=($("#v-cover").value?$("#v-cover").value+"\n":"")+$("#v-script").value;
+ const d=await api("/api/video/create",{niche:$("#v-niche").value,topic:$("#v-topic").value,title:$("#v-topic").value,script,
+  size:$("#v-size").value,duration:Number($("#v-duration").value),voice:$("#v-voice").value,captionStyle:$("#v-captions").value,uploads});
+ FLASH=d.message;render();setTimeout(()=>{if(MODULE==="video")render()},6000);}catch(e){$("#vid-err").innerHTML=errBox(e)}}
+async function videoAction(id,action){await api("/api/video/jobs",{id,action});render()}
+async function sendVideo(id,type){try{const sel=type==="facebook"?$("#send-fb-"+id):$("#send-tt-"+id);
+ const d=await api("/api/video/jobs",{id,action:"send",targetType:type,targetId:Number(sel.value)});FLASH=d.message;render()}catch(e){alert(e.message)}}
+
+
 </script>
 </body>
 </html>

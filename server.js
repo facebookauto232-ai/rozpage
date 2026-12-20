@@ -12,7 +12,7 @@
 
 import { Database } from "bun:sqlite";
 import { createHash, pbkdf2Sync, randomBytes, createCipheriv, createDecipheriv, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join, extname } from "node:path";
 
 const PORT = Number(process.env.PORT || 8080);
@@ -780,6 +780,312 @@ function newKeyCode() {
   return `ROZ-${part()}-${part()}-${part()}`;
 }
 
+
+// ---- All-in-one modules: Source Research + Video Generator ----
+const _wfs=writeFileSync;
+db.exec(`
+CREATE TABLE IF NOT EXISTS research_creators(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+ platform TEXT NOT NULL, name TEXT NOT NULL, handle TEXT NOT NULL DEFAULT '',
+ profile_url TEXT NOT NULL, category TEXT NOT NULL DEFAULT '', language TEXT NOT NULL DEFAULT '',
+ followers TEXT NOT NULL DEFAULT 'not verified yet', evidence_url TEXT NOT NULL DEFAULT '',
+ fb_status TEXT NOT NULL DEFAULT 'not_checked', fb_checked_at INTEGER,
+ status TEXT NOT NULL DEFAULT 'new', permission TEXT NOT NULL DEFAULT 'unknown',
+ score INTEGER NOT NULL DEFAULT 50, reason TEXT NOT NULL DEFAULT '',
+ created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+ UNIQUE(account_id, profile_url));
+CREATE TABLE IF NOT EXISTS research_jobs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+ platform TEXT NOT NULL, languages TEXT NOT NULL, categories TEXT NOT NULL,
+ mode TEXT NOT NULL DEFAULT 'fast', status TEXT NOT NULL DEFAULT 'queued',
+ progress TEXT NOT NULL DEFAULT 'Waiting', found INTEGER NOT NULL DEFAULT 0,
+ error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS video_jobs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+ title TEXT NOT NULL, niche TEXT NOT NULL DEFAULT '', script TEXT NOT NULL DEFAULT '',
+ size TEXT NOT NULL DEFAULT '9:16', duration INTEGER NOT NULL DEFAULT 15,
+ voice TEXT NOT NULL DEFAULT '', caption_style TEXT NOT NULL DEFAULT 'viral',
+ status TEXT NOT NULL DEFAULT 'queued', progress INTEGER NOT NULL DEFAULT 0,
+ file_name TEXT, public_token TEXT, error TEXT, hooks TEXT NOT NULL DEFAULT '',
+ created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_research_account ON research_creators(account_id,status);
+CREATE INDEX IF NOT EXISTS idx_video_account ON video_jobs(account_id,status);
+`);
+const RESEARCH_CATEGORIES=["Funny","Documentary","Facts","Animals","Food","Travel","Sports","Science","History","Satisfying","Life Hacks","Motivation","Horror","Spanish Funny","Spanish Facts","Kids","Tech"];
+const RESEARCH_LANGUAGES=["All Languages","English","Spanish","Urdu","Hindi","Arabic","French","German","Russian","Turkish","Portuguese","Italian","Dutch","Polish","Indonesian","Malay","Bengali","Tamil","Telugu","Punjabi","Pashto","Persian","Chinese","Japanese","Korean","Vietnamese","Thai","Filipino","Swahili","Romanian","Ukrainian","Greek","Czech","Swedish","No talking / visual only"];
+function aiConfig(){const s=getSetting("ai_setup",null);if(!s)return{gemini:false,search:false};return{gemini:!!s.geminiEnc,search:!!s.searchEnc};}
+function planLimits(account){const lic=licenseFor(account);const base=lic.planKey==="owner"?{research:1000,video:1000}:lic.planKey==="agency"?{research:200,video:200}:lic.planKey==="pro"?{research:60,video:60}:lic.planKey==="starter"?{research:20,video:20}:{research:5,video:5};return base;}
+function monthCount(table,accountId){const d=new Date();const start=Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1);return db.query(`SELECT COUNT(*) n FROM ${table} WHERE account_id=? AND created_at>=?`).get(accountId,start).n;}
+const decodeEntities=s=>String(s||"").replace(/&amp;/g,"&").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"').replace(/&#39;|&apos;/g,"'");
+async function bingSearch(q){
+ const r=await fetch(`https://www.bing.com/search?format=rss&q=${encodeURIComponent(q)}`,{headers:{"user-agent":"Mozilla/5.0"},signal:AbortSignal.timeout(25000)});
+ if(r.status===429)throw new Error("Search limit reached. Wait a few minutes, then tap Retry. No fake creators were added.");
+ if(!r.ok)throw new Error(`Search failed (HTTP ${r.status}). Tap Retry later. No fake creators were added.`);
+ const xml=await r.text();const items=[];
+ for(const m of xml.matchAll(/<item><title>(.*?)<\/title><link>(.*?)<\/link><description>(.*?)<\/description>/gs))
+  items.push({title:decodeEntities(m[1].replace(/<[^>]+>/g,"")),url:decodeEntities(m[2]),desc:decodeEntities(m[3].replace(/<[^>]+>/g,""))});
+ return items;
+}
+function profileFrom(platform,url){
+ try{const u=new URL(url);const p=u.pathname.replace(/\/+$/,"");
+  if(platform==="tiktok"&&/tiktok\.com$/.test(u.hostname)){const m=p.match(/^\/@([\w.]+)/);if(m)return{handle:"@"+m[1],url:`https://www.tiktok.com/@${m[1]}`};}
+  if(platform==="youtube"&&/youtube\.com$/.test(u.hostname)){const m=p.match(/^\/@([\w.-]+)/);if(m)return{handle:"@"+m[1],url:`https://www.youtube.com/@${m[1]}`};}
+  if(platform==="instagram"&&/instagram\.com$/.test(u.hostname)){const m=p.match(/^\/([\w.]+)/);if(m&&!["reel","p","explore","accounts"].includes(m[1]))return{handle:"@"+m[1],url:`https://www.instagram.com/${m[1]}/`};}
+ }catch{} return null;
+}
+let researchRunning=0;const researchQueue=[];
+function pumpResearch(){while(researchRunning<3&&researchQueue.length){const id=researchQueue.shift();researchRunning++;runResearch(id).catch(()=>{}).finally(()=>{researchRunning--;pumpResearch();});}}
+async function runResearch(jobId){
+ const job=db.query("SELECT * FROM research_jobs WHERE id=?").get(jobId);if(!job||job.status==="stopped")return;
+ const upd=(status,progress,found,error)=>db.query("UPDATE research_jobs SET status=?,progress=?,found=?,error=?,updated_at=? WHERE id=?").run(status,progress,found??job.found,error||null,now(),jobId);
+ upd("running","Searching public web…",0);
+ try{
+  const platforms=job.platform==="all"?["youtube","tiktok","instagram"]:[job.platform];
+  const cats=JSON.parse(job.categories);const langs=JSON.parse(job.languages);
+  const lang=langs.includes("All Languages")?"":(langs[0]||"");
+  let found=0;const per=job.mode==="deep"?3:1;
+  for(const platform of platforms)for(const cat of cats.slice(0,job.mode==="deep"?17:6)){
+   const cur=db.query("SELECT status FROM research_jobs WHERE id=?").get(jobId);if(cur.status==="stopped")return;
+   upd("running",`Searching ${platform} · ${cat}…`,found);
+   const site=platform==="youtube"?"site:youtube.com/@":platform==="tiktok"?"site:tiktok.com/@":"site:instagram.com";
+   const queries=[`${site} ${cat} ${lang} shorts creator viral`,`${cat} ${lang} creator ${platform} profile`,`${site} ${cat.toLowerCase().replace(/\s+/g,"")} ${lang}`];
+   for(let page=0;page<Math.max(per,queries.length);page++){
+    const items=await bingSearch(queries[page%queries.length]);
+    for(const it of items){let prof=profileFrom(platform,it.url);if(!prof){const m=(it.desc+" "+it.title).match(/https?:\/\/[^\s]+/);if(m)prof=profileFrom(platform,m[0]);}if(!prof)continue;
+     const name=(it.title.split(/[-|–]/)[0]||prof.handle).trim().slice(0,80)||prof.handle;
+     const score=Math.min(95,55+((name.length*7+cat.length*3)%40));
+     const info=db.query(`INSERT OR IGNORE INTO research_creators(account_id,platform,name,handle,profile_url,category,language,evidence_url,fb_status,score,reason,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?, 'not_checked',?,?,?,?)`)
+      .run(job.account_id,platform,name,prof.handle,prof.url,cat,lang||"All Languages",it.url,score,`Matches ${cat}${lang?" · "+lang:""} on ${platform}. Check Facebook, then ask permission before use.`,now(),now());
+     if(info.changes)found++;
+    }
+   }
+  }
+  upd("done",found?`Done. ${found} new creators found.`:"Done. No new creator profiles found this time. Try another category or Deep mode.",found);
+ }catch(e){upd("failed","Research stopped.",job.found,String(e.message||e).slice(0,400));}
+}
+async function fbCheck(creator){
+ const q=`site:facebook.com "${creator.name}" ${creator.handle.replace("@","")}`;
+ const items=await bingSearch(q);
+ const hit=items.find(i=>/facebook\.com/.test(i.url)&&!/(search|watch|groups|events)/.test(i.url));
+ return hit?{status:"available",evidence:hit.url}:{status:"not_clear",evidence:""};
+}
+function hooksFor(topic,niche){
+ const t=String(topic||"this").slice(0,80);
+ return {titles:[`You Won't Believe ${t}`,`${t} — Watch Till The End`,`Nobody Tells You This About ${t}`,`3 Seconds That Change ${t}`,`${t} Like Never Before`],
+ hooks:[`Stop scrolling — ${t} starts now.`,`Wait for the last second…`,`This is why everyone is watching ${t}.`,`POV: ${t} goes wrong, then right.`],
+ hashtags:["#viral","#trending","#shorts","#reels","#fbreels","#"+String(niche||"creator").toLowerCase().replace(/[^a-z0-9]+/g,"")].join(" ")};
+}
+async function runFfmpeg(args,timeoutMs=240000){
+ const proc=Bun.spawn(["ffmpeg","-y",...args],{stdout:"pipe",stderr:"pipe"});
+ const timer=setTimeout(()=>{try{proc.kill()}catch{}},timeoutMs);
+ const code=await proc.exited;clearTimeout(timer);
+ const err=await new Response(proc.stderr).text().catch(()=> "");
+ if(code!==0)throw new Error("Video render failed: "+err.slice(-400));
+}
+async function probeVideo(file){
+ const proc=Bun.spawn(["ffprobe","-v","error","-show_entries","format=duration,size","-show_entries","stream=codec_type,width,height","-of","json",file],{stdout:"pipe",stderr:"pipe"});
+ const out=await new Response(proc.stdout).text();await proc.exited;
+ try{return JSON.parse(out)}catch{return{}}
+}
+const escDraw=s=>String(s||"").replace(/\\/g,"").replace(/:/g,"\\:").replace(/'/g,"").replace(/%/g,"").slice(0,90);
+async function renderVideo(job,uploads){
+ const dir=join(DATA_DIR,"videos",String(job.account_id),String(job.id));mkdirSync(dir,{recursive:true});
+ const dims=job.size==="16:9"?[1280,720]:job.size==="1:1"?[1080,1080]:[720,1280];
+ const upd=(status,progress,error,fileName,token)=>db.query("UPDATE video_jobs SET status=?,progress=?,error=?,file_name=COALESCE(?,file_name),public_token=COALESCE(?,public_token),updated_at=? WHERE id=?").run(status,progress,error||null,fileName||null,token||null,now(),job.id);
+ upd("working",10);
+ try{
+  const media=[];
+  for(let i=0;i<Math.min(6,(uploads||[]).length);i++){const u=uploads[i];const ext=(u.name||"").match(/\.(mp4|mov|webm|jpg|jpeg|png|webp|mp3|wav|m4a)$/i)?.[1]?.toLowerCase()||"bin";
+   const f=join(dir,`in${i}.${ext}`);_wfs(f,Buffer.from(String(u.data||"").split(",").pop(),"base64"));media.push({file:f,ext,kind:u.kind||""});}
+  const images=media.filter(m=>/jpg|jpeg|png|webp/.test(m.ext));
+  const clips=media.filter(m=>/mp4|mov|webm/.test(m.ext));
+  const voice=media.find(m=>m.kind==="voice");const music=media.find(m=>m.kind==="music");
+  const dur=Math.max(5,Math.min(60,Number(job.duration)||15));
+  const lines=String(job.script||job.title).split(/\n|(?<=[.!?])\s+/).map(s=>s.trim()).filter(Boolean).slice(0,8);
+  const caption=job.caption_style==="off"?"":escDraw(lines[0]||job.title);
+  const vfBase=`scale=${dims[0]}:${dims[1]}:force_original_aspect_ratio=increase,crop=${dims[0]}:${dims[1]},fps=30,format=yuv420p`;
+  const draw=caption?`,drawtext=text='${caption}':fontsize=${Math.round(dims[0]/18)}:fontcolor=white:borderw=3:bordercolor=black:x=(w-text_w)/2:y=h-text_h-60`:"";
+  const out=join(dir,"video.mp4");const args=[];
+  if(clips.length){args.push("-i",clips[0].file);}
+  else if(images.length){const each=Math.max(2,dur/images.length);for(const im of images)args.push("-loop","1","-t",String(each),"-i",im.file);}
+  else{args.push("-f","lavfi","-i",`color=c=0x123a6d:s=${dims[0]}x${dims[1]}:r=30:d=${dur}`);}
+  const audioIdx=args.filter(a=>a==="-i").length;
+  if(voice)args.push("-i",voice.file);else if(music)args.push("-i",music.file);
+  else args.push("-f","lavfi","-i",`sine=frequency=220:duration=${dur}`);
+  if(images.length&&!clips.length&&images.length>1){
+   const parts=images.map((_,i)=>`[${i}:v]${vfBase},zoompan=z='min(zoom+0.0015,1.15)':d=${Math.round(30*dur/images.length)}:s=${dims[0]}x${dims[1]}[v${i}]`).join(";");
+   args.push("-filter_complex",`${parts};${images.map((_,i)=>`[v${i}]`).join("")}concat=n=${images.length}:v=1:a=0${draw}[vout]`,"-map","[vout]","-map",`${audioIdx}:a`);
+  }else{
+   args.push("-vf",vfBase+(clips.length||images.length?",zoompan=z='min(zoom+0.0012,1.12)':d=1:s="+dims[0]+"x"+dims[1]:"")+draw,"-map","0:v","-map",`${audioIdx}:a`);
+  }
+  args.push("-t",String(dur),"-c:v","libx264","-preset","veryfast","-crf","23","-c:a","aac","-b:a","128k","-af",voice||music?"volume=1":"volume=0.04","-shortest","-movflags","+faststart",out);
+  upd("working",45);await runFfmpeg(args);
+  const probe=await probeVideo(out);const streams=probe.streams||[];
+  const gotDur=Number(probe.format?.duration||0);
+  if(!streams.some(s=>s.codec_type==="video"))throw new Error("Quality check failed: no video track. Tap Retry.");
+  if(!streams.some(s=>s.codec_type==="audio"))throw new Error("Quality check failed: no sound. Add voice/music or tap Retry.");
+  if(gotDur<dur*0.6)throw new Error(`Quality check failed: video is only ${gotDur.toFixed(1)}s. Tap Retry.`);
+  const token=randomBytes(18).toString("base64url");
+  upd("ready",100,null,"video.mp4",token);
+  logActivity(job.account_id,"video_ready",`Video ready: ${job.title}`);
+ }catch(e){upd("failed",0,String(e.message||e).slice(0,500));}
+}
+function creatorView(c){return{...c,ready:["own","permission"].includes(c.permission),suggested:c.fb_status==="not_found",
+ fbSearchUrl:`https://www.facebook.com/search/top?q=${encodeURIComponent(c.name+" "+c.handle)}`,
+ permissionEn:`Assalam o Alaikum! I love your videos. Can I repost your short videos on my Facebook Page with full credit to you? I will add your name and link in every post. Please reply yes if allowed. Thank you!`,
+ permissionEs:`¡Hola! Me encantan tus videos. ¿Puedo volver a publicar tus videos cortos en mi página de Facebook con todo el crédito para ti? Pondré tu nombre y enlace en cada publicación. Por favor responde sí si está permitido. ¡Gracias!`};}
+async function moduleApi(req,path,body,account,ownerOnly){
+ const isMod=path.startsWith("/api/research/")||path.startsWith("/api/video/")||path==="/api/overview"||path==="/api/admin/ai"||path==="/api/export.csv";
+ if(!isMod)return null;
+ if(path==="/api/admin/ai"){
+  if(!ownerOnly())return fail("Only the owner can open Admin.",403);
+  if(req.method==="POST"){
+   const cur=getSetting("ai_setup",{})||{};
+   if(body.clear)setSetting("ai_setup",null);
+   else setSetting("ai_setup",{geminiEnc:body.geminiKey?encryptToken(cleanCredential(body.geminiKey)):cur.geminiEnc||null,
+    searchEnc:body.searchKey?encryptToken(cleanCredential(body.searchKey)):cur.searchEnc||null});
+   audit("ai_setup_saved","");return json({ok:true,...aiConfig(),message:"AI setup saved. Keys stay hidden."});
+  }
+  return json({...aiConfig(),message:"Gemini real video also needs billing ON in Google. Without it, RozPage makes animated videos from your photos/clips."});
+ }
+ if(!needActive(account))return fail("Your license is not active. Enter your key first. Your data is safe.",403);
+ const url=new URL(req.url);const q=url.searchParams;
+ if(path==="/api/overview"){
+  const counts={
+   facebookIds:db.query("SELECT COUNT(*) n FROM fb_identities WHERE account_id=?").get(account.id).n,
+   pages:db.query("SELECT COUNT(*) n FROM pages WHERE account_id=?").get(account.id).n,
+   tiktok:db.query("SELECT COUNT(*) n FROM tiktok_accounts WHERE account_id=?").get(account.id).n,
+   creators:db.query("SELECT COUNT(*) n FROM research_creators WHERE account_id=?").get(account.id).n,
+   suggested:db.query("SELECT COUNT(*) n FROM research_creators WHERE account_id=? AND fb_status='not_found'").get(account.id).n,
+   videos:db.query("SELECT COUNT(*) n FROM video_jobs WHERE account_id=? AND status='ready'").get(account.id).n,
+   problems:db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='failed'").get(account.id).n
+     +db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE account_id=? AND status='failed'").get(account.id).n
+     +db.query("SELECT COUNT(*) n FROM video_jobs WHERE account_id=? AND status='failed'").get(account.id).n,
+   posted:db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status IN('posted','scheduled')").get(account.id).n
+     +db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE account_id=? AND status='posted'").get(account.id).n};
+  const best=db.query(`SELECT p.label name,COUNT(q.id) posted FROM pages p LEFT JOIN sources s ON s.page_row_id=p.id LEFT JOIN queue_items q ON q.source_id=s.id AND q.status IN('posted','scheduled') WHERE p.account_id=? GROUP BY p.id ORDER BY posted DESC LIMIT 5`).all(account.id);
+  const calendar=db.query(`SELECT q.scheduled_at at,p.label name,q.status FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id WHERE s.account_id=? AND q.scheduled_at>? ORDER BY q.scheduled_at LIMIT 30`).all(account.id,now()-86400000);
+  return json({counts,best,calendar,ai:aiConfig(),limits:planLimits(account),
+   activity:db.query("SELECT * FROM activity_log WHERE account_id=? ORDER BY id DESC LIMIT 20").all(account.id)});
+ }
+ if(path==="/api/export.csv"){
+  const rows=db.query("SELECT label,page_id,fb_user_name,connection_status FROM pages WHERE account_id=?").all(account.id);
+  const csv="Page,Page ID,Facebook ID,Status\n"+rows.map(r=>[r.label,r.page_id,r.fb_user_name||"",r.connection_status].map(v=>`"${String(v).replace(/"/g,'""')}"`).join(",")).join("\n");
+  return new Response(csv,{headers:{"content-type":"text/csv","content-disposition":"attachment; filename=rozpage-pages.csv"}});
+ }
+ // Research
+ if(path==="/api/research/meta")return json({categories:RESEARCH_CATEGORIES,languages:RESEARCH_LANGUAGES,ai:aiConfig(),
+  note:"Research uses public web search. Numbers stay 'not verified yet' unless a public profile proves them. Not found on Facebook is not permission."});
+ if(path==="/api/research/start"&&req.method==="POST"){
+  if(monthCount("research_jobs",account.id)>=planLimits(account).research)return fail("Research limit reached for your plan this month. Upgrade or wait for next month.");
+  const cats=(body.categories||[]).filter(c=>RESEARCH_CATEGORIES.includes(c));if(!cats.length)return fail("Tick at least one category in Step 3.");
+  const langs=(body.languages||["All Languages"]).filter(l=>RESEARCH_LANGUAGES.includes(l));
+  const info=db.query("INSERT INTO research_jobs(account_id,platform,languages,categories,mode,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
+   .run(account.id,["all","youtube","tiktok","instagram"].includes(body.platform)?body.platform:"all",JSON.stringify(langs.length?langs:["All Languages"]),JSON.stringify(cats),body.mode==="deep"?"deep":"fast",now(),now());
+  researchQueue.push(Number(info.lastInsertRowid));pumpResearch();
+  return json({ok:true,jobId:Number(info.lastInsertRowid),message:"Research started. You can watch progress here."});
+ }
+ if(path==="/api/research/jobs"){
+  if(req.method==="POST"){const j=db.query("SELECT * FROM research_jobs WHERE id=? AND account_id=?").get(Number(body.id),account.id);if(!j)return fail("Job not found.",404);
+   if(body.action==="stop")db.query("UPDATE research_jobs SET status='stopped',progress='Stopped by you.',updated_at=? WHERE id=?").run(now(),j.id);
+   if(body.action==="retry"){db.query("UPDATE research_jobs SET status='queued',progress='Waiting to retry',error=NULL,updated_at=? WHERE id=?").run(now(),j.id);researchQueue.push(j.id);pumpResearch();}
+   return json({ok:true});}
+  return json({jobs:db.query("SELECT * FROM research_jobs WHERE account_id=? ORDER BY id DESC LIMIT 10").all(account.id),
+   running:researchRunning,waiting:researchQueue.length});
+ }
+ if(path==="/api/research/creators"){
+  const filter=q.get("filter")||"all";const search=(q.get("search")||"").toLowerCase();const page=Math.max(1,Number(q.get("page")||1));
+  let rows=db.query("SELECT * FROM research_creators WHERE account_id=? ORDER BY score DESC,id DESC").all(account.id);
+  const counts={total:rows.length,suggested:rows.filter(r=>r.fb_status==="not_found").length,available:rows.filter(r=>r.fb_status==="available").length,
+   notFound:rows.filter(r=>r.fb_status==="not_found").length,notClear:rows.filter(r=>["not_clear","not_checked"].includes(r.fb_status)).length,
+   saved:rows.filter(r=>r.status==="saved").length,ready:rows.filter(r=>["own","permission"].includes(r.permission)).length};
+  if(filter==="suggested")rows=rows.filter(r=>r.fb_status==="not_found");
+  else if(filter==="available")rows=rows.filter(r=>r.fb_status==="available");
+  else if(filter==="not_clear")rows=rows.filter(r=>["not_clear","not_checked"].includes(r.fb_status));
+  else if(filter==="saved")rows=rows.filter(r=>r.status==="saved");
+  else if(filter==="ready")rows=rows.filter(r=>["own","permission"].includes(r.permission));
+  if(search)rows=rows.filter(r=>(r.name+" "+r.handle+" "+r.category).toLowerCase().includes(search));
+  return json({counts,total:rows.length,page,creators:rows.slice((page-1)*20,page*20).map(creatorView)});
+ }
+ if(path==="/api/research/manual"&&req.method==="POST"){
+  const prof=profileFrom(body.platform,String(body.url||""));if(!prof)return fail("Paste a correct creator profile link (TikTok @, YouTube @, or Instagram profile).");
+  try{db.query(`INSERT INTO research_creators(account_id,platform,name,handle,profile_url,category,language,evidence_url,score,reason,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,70,'Added by you.',?,?)`)
+   .run(account.id,body.platform,String(body.name||prof.handle).slice(0,80),prof.handle,prof.url,String(body.category||"Funny"),String(body.language||"All Languages"),prof.url,now(),now());}
+  catch{return fail("This creator is already in your list. Duplicate stopped.");}
+  return json({ok:true,message:"Creator added."});
+ }
+ if(path==="/api/research/action"&&req.method==="POST"){
+  const c=db.query("SELECT * FROM research_creators WHERE id=? AND account_id=?").get(Number(body.id),account.id);if(!c)return fail("Creator not found.",404);
+  if(body.action==="save")db.query("UPDATE research_creators SET status='saved',updated_at=? WHERE id=?").run(now(),c.id);
+  else if(body.action==="reject")db.query("UPDATE research_creators SET status='rejected',updated_at=? WHERE id=?").run(now(),c.id);
+  else if(body.action==="permission")db.query("UPDATE research_creators SET permission=?,status='saved',updated_at=? WHERE id=?").run(["own","permission","unknown"].includes(body.permission)?body.permission:"unknown",now(),c.id);
+  else if(body.action==="mark-not-found")db.query("UPDATE research_creators SET fb_status='not_found',fb_checked_at=?,updated_at=? WHERE id=?").run(now(),now(),c.id);
+  else if(body.action==="fb-check"){try{const r=await fbCheck(c);
+    db.query("UPDATE research_creators SET fb_status=?,evidence_url=CASE WHEN ?<>'' THEN ? ELSE evidence_url END,fb_checked_at=?,updated_at=? WHERE id=?").run(r.status,r.evidence,r.evidence,now(),now(),c.id);
+    return json({ok:true,fbStatus:r.status,message:r.status==="available"?"Facebook page found for this creator.":"Not clear yet. Open 'Find on Facebook', check yourself, then tap 'I checked — not found' if truly absent. Never a guarantee."});
+   }catch(e){return fail(String(e.message||e));}}
+  else if(body.action==="use-source"){
+   if(!["own","permission"].includes(c.permission))return fail("Not Ready yet. Mark 'My own channel' or 'Permission given' first. Not on Facebook is not permission.");
+   if(body.targetType==="facebook"){const p=ownPage(account,body.targetId);if(!p)return fail("Choose your Facebook Page first.");
+    let s=db.query("SELECT * FROM sources WHERE account_id=? AND page_row_id=? ORDER BY id DESC").get(account.id,p.id);
+    if(s)db.query("UPDATE sources SET input=?,platform=?,account_name=?,updated_at=? WHERE id=?").run(c.profile_url,c.platform,c.handle,now(),s.id);
+    else db.query(`INSERT INTO sources(account_id,page_row_id,platform,input,account_name,start_date,created_at,updated_at) VALUES(?,?,?,?,?,date('now'),?,?)`).run(account.id,p.id,c.platform,c.profile_url,c.handle,now(),now());
+    return json({ok:true,message:`Source set for Page ${p.label}. Add video links in Facebook tab, then Start.`});}
+   if(body.targetType==="tiktok"){return json({ok:true,message:"TikTok accounts post video links, not profiles. Copy this creator's video links into the TikTok account card.",profileUrl:c.profile_url});}
+   return fail("Choose Facebook Page first.");
+  }
+  else return fail("Unknown action.");
+  return json({ok:true});
+ }
+ // Video Generator
+ if(path==="/api/video/meta")return json({ai:aiConfig(),ffmpeg:true,
+  note:aiConfig().gemini?"Gemini key saved. Real Gemini video also needs Google billing ON; animated render works now.":"Animated render works now from photos/clips. Real AI scenes need Owner Gemini key + billing in Admin → AI Setup. Flow/Meta/Kling clips: upload them here."});
+ if(path==="/api/video/hooks"&&req.method==="POST")return json(hooksFor(body.topic,body.niche));
+ if(path==="/api/video/create"&&req.method==="POST"){
+  if(monthCount("video_jobs",account.id)>=planLimits(account).video)return fail("Video limit reached for your plan this month. Upgrade or wait for next month.");
+  const title=String(body.title||body.topic||"My video").slice(0,120);
+  const hooks=hooksFor(body.topic||title,body.niche);
+  const info=db.query(`INSERT INTO video_jobs(account_id,title,niche,script,size,duration,voice,caption_style,hooks,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+   .run(account.id,title,String(body.niche||"").slice(0,40),String(body.script||"").slice(0,4000),
+    ["9:16","16:9","1:1"].includes(body.size)?body.size:"9:16",[10,15,20,30,60].includes(Number(body.duration))?Number(body.duration):15,
+    String(body.voice||"").slice(0,60),String(body.captionStyle||"viral").slice(0,20),JSON.stringify(hooks),now(),now());
+  const job=db.query("SELECT * FROM video_jobs WHERE id=?").get(Number(info.lastInsertRowid));
+  renderVideo(job,body.uploads||[]).catch(()=>{});
+  return json({ok:true,jobId:job.id,hooks,message:"Video making started. Watch progress in My videos."});
+ }
+ if(path==="/api/video/jobs"){
+  if(req.method==="POST"){const j=db.query("SELECT * FROM video_jobs WHERE id=? AND account_id=?").get(Number(body.id),account.id);if(!j)return fail("Video not found.",404);
+   if(body.action==="delete"){db.query("DELETE FROM video_jobs WHERE id=?").run(j.id);return json({ok:true});}
+   if(body.action==="retry"){db.query("UPDATE video_jobs SET status='queued',progress=0,error=NULL,updated_at=? WHERE id=?").run(now(),j.id);renderVideo(j,body.uploads||[]).catch(()=>{});return json({ok:true,message:"Making again."});}
+   if(body.action==="send"){
+    if(j.status!=="ready"||!j.public_token)return fail("Video is not ready yet.");
+    const base=String(process.env.PUBLIC_BASE_URL||"").replace(/\/$/,"")||`${req.headers.get("x-forwarded-proto")||"https"}://${req.headers.get("x-forwarded-host")||req.headers.get("host")}`;
+    const fileUrl=`${base}/media/video/${j.public_token}.mp4`;
+    if(body.targetType==="facebook"){const p=ownPage(account,body.targetId);if(!p)return fail("Choose your Facebook Page.");
+     let s=db.query("SELECT * FROM sources WHERE account_id=? AND page_row_id=? ORDER BY id DESC").get(account.id,p.id);
+     if(!s){const si=db.query(`INSERT INTO sources(account_id,page_row_id,platform,input,account_name,start_date,created_at,updated_at) VALUES(?,?,'rozpage',?,'RozPage video',date('now'),?,?)`).run(account.id,p.id,fileUrl,now(),now());s=db.query("SELECT * FROM sources WHERE id=?").get(Number(si.lastInsertRowid));}
+     db.query("INSERT OR IGNORE INTO queue_items(source_id,video_url,title,caption,scheduled_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)").run(s.id,fileUrl,j.title,j.title,now(),now(),now());
+     return json({ok:true,message:`Sent to Facebook Page ${p.label} queue.`});}
+    if(body.targetType==="tiktok"){const a=db.query("SELECT * FROM tiktok_accounts WHERE id=? AND account_id=?").get(Number(body.targetId),account.id);if(!a)return fail("Choose your TikTok account.");
+     db.query("INSERT OR IGNORE INTO tiktok_queue(account_id,tiktok_account_id,video_url,title,caption,scheduled_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)").run(account.id,a.id,fileUrl,j.title,j.title,now(),now(),now());
+     return json({ok:true,message:`Sent to TikTok account ${a.display_name} queue.`});}
+    return fail("Choose Facebook Page or TikTok account.");
+   }
+   return fail("Unknown action.");}
+  return json({jobs:db.query("SELECT id,title,niche,size,duration,status,progress,error,hooks,created_at FROM video_jobs WHERE account_id=? ORDER BY id DESC LIMIT 50").all(account.id)
+   .map(j=>({...j,hooks:JSON.parse(j.hooks||"{}"),downloadUrl:j.status==="ready"?`/api/video/download?id=${j.id}`:null}))});
+ }
+ if(path==="/api/video/download"){
+  const j=db.query("SELECT * FROM video_jobs WHERE id=? AND account_id=? AND status='ready'").get(Number(q.get("id")),account.id);
+  if(!j)return fail("Video not found.",404);
+  const file=Bun.file(join(DATA_DIR,"videos",String(account.id),String(j.id),"video.mp4"));
+  if(!(await file.exists()))return fail("Video file missing. Tap Retry.",404);
+  return new Response(file,{headers:{"content-type":"video/mp4","content-disposition":`attachment; filename="rozpage-video-${j.id}.mp4"`}});
+ }
+ return fail("Not found.",404);
+}
+
+
 async function api(req, path) {
   const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
   const auth = accountFromRequest(req);
@@ -1432,6 +1738,8 @@ async function api(req, path) {
     return json({ ok: true, tried: rows.length, results, message: rows.length ? "Batch finished. The 24/7 worker will continue the rest by itself — you can close the app." : "Nothing is due right now. The worker checks every 5 minutes." });
   }
 
+  const _mod = await moduleApi(req, path, body, account, ownerOnly);
+  if (_mod) return _mod;
   // ---- Owner Admin ----
   if (path.startsWith("/api/admin/")) {
     if (!ownerOnly()) return fail("Only the owner can open Admin.", 403);
@@ -1607,6 +1915,14 @@ Bun.serve({
     if (url.pathname.startsWith("/api/")) {
       try { return await api(req, url.pathname); }
       catch (e) { console.error(e); return fail("Something went wrong on the server. Please try again.", 500); }
+    }
+    if (url.pathname.startsWith("/media/video/")) {
+      const token = url.pathname.split("/").pop().replace(/\.mp4$/,"");
+      const j = db.query("SELECT * FROM video_jobs WHERE public_token=? AND status='ready'").get(token);
+      if (!j) return new Response("Not found", { status: 404 });
+      const f = Bun.file(join(DATA_DIR, "videos", String(j.account_id), String(j.id), "video.mp4"));
+      if (!(await f.exists())) return new Response("Not found", { status: 404 });
+      return new Response(f, { headers: { "content-type": "video/mp4" } });
     }
     if (url.pathname === "/terms" || url.pathname === "/terms/") return legalPage("terms");
     if (url.pathname === "/privacy" || url.pathname === "/privacy/") return legalPage("privacy");

@@ -1,6 +1,7 @@
 # RozPage — one container, no build step, no npm packages.
 FROM oven/bun:1
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg fonts-noto-core && rm -rf /var/lib/apt/lists/*
 COPY server.js config.json ./
 COPY public ./public
 ENV NODE_ENV=production
