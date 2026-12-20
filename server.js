@@ -89,6 +89,17 @@ CREATE TABLE IF NOT EXISTS admin_audit (
 CREATE INDEX IF NOT EXISTS idx_queue_due ON queue_items(status, scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_pages_account ON pages(account_id);
 CREATE INDEX IF NOT EXISTS idx_sources_account ON sources(account_id);
+CREATE TABLE IF NOT EXISTS fb_oauth_states (
+  state_hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL,
+  session_id INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS fb_pending_pages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+  page_id TEXT NOT NULL, name TEXT NOT NULL, category TEXT,
+  token_enc TEXT NOT NULL, token_last4 TEXT NOT NULL,
+  expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  UNIQUE(account_id, page_id));
+CREATE INDEX IF NOT EXISTS idx_fb_pending_account ON fb_pending_pages(account_id);
 `);
 
 // First start only: load the owner's real brand / plans / Terms / Privacy
@@ -207,7 +218,31 @@ function accountFromRequest(req) {
 // ---------------------------------------------------------------------------
 // Facebook + TikTok
 // ---------------------------------------------------------------------------
-const GRAPH = "https://graph.facebook.com/v21.0";
+const GRAPH = process.env.FACEBOOK_GRAPH_BASE || "https://graph.facebook.com/v21.0";
+const FB_DIALOG = process.env.FACEBOOK_DIALOG_BASE || "https://www.facebook.com/v21.0/dialog/oauth";
+const FB_SCOPES = "pages_show_list,pages_read_engagement,pages_manage_posts";
+// The Meta app belongs to the RozPage owner. It can be set with environment
+// variables, or saved by the Owner in Admin (App Secret encrypted at rest,
+// never returned by the API). Customers never see it.
+function facebookConfig() {
+  const envId = String(process.env.FACEBOOK_APP_ID || "").trim();
+  const envSecret = String(process.env.FACEBOOK_APP_SECRET || "").trim();
+  if (envId && envSecret) return { appId: envId, appSecret: envSecret, source: "env" };
+  const saved = getSetting("facebook_app", null);
+  if (saved?.appId && saved?.secretEnc) {
+    try { return { appId: String(saved.appId), appSecret: decryptToken(saved.secretEnc), source: "admin" }; } catch { return null; }
+  }
+  return null;
+}
+function facebookRedirectUri(req) {
+  const base = String(process.env.PUBLIC_BASE_URL || "").trim().replace(/\/$/, "");
+  if (base) return `${base}/api/facebook/connect/callback`;
+  const url = new URL(req.url);
+  const proto = req.headers.get("x-forwarded-proto") || url.protocol.replace(":", "");
+  const host = req.headers.get("x-forwarded-host") || req.headers.get("host") || url.host;
+  return `${proto}://${host}/api/facebook/connect/callback`;
+}
+const fbSetupMessage = "Meta app setup is needed first. The Owner must save the Meta App ID and App Secret in Admin → Facebook Setup. Then tap Connect Facebook again.";
 async function graphJson(url, init) {
   const res = await fetch(url, { signal: AbortSignal.timeout(180000), ...init });
   const data = await res.json().catch(() => ({}));
@@ -220,7 +255,7 @@ async function graphJson(url, init) {
 async function testPageToken(page) {
   const token = decryptToken(page.token_enc);
   try {
-    const d = await graphJson(`${GRAPH}/${encodeURIComponent(page.page_id)}?fields=id,name,category&access_token=${encodeURIComponent(token)}`);
+    const d = await graphJson(`${GRAPH}/${encodeURIComponent(page.page_id)}?fields=id,name,category`, { headers: { authorization: `Bearer ${token}` } });
     if (String(d.id) !== String(page.page_id)) throw new Error(`Facebook returned Page ${d.id}, not ${page.page_id}. Check the Page ID and token belong together.`);
     db.query("UPDATE pages SET fb_name=?, last_test_status='connected', last_test_message=?, last_tested_at=? WHERE id=?")
       .run(d.name || null, `Connected to “${d.name || page.label}”.`, now(), page.id);
@@ -439,6 +474,8 @@ async function api(req, path) {
     return json({ ok: true, message: "Password changed. Now log in with your new password." });
   }
 
+  if (!account && path === "/api/facebook/connect/callback")
+    return new Response(null, { status: 302, headers: { location: "/?fb=error&msg=" + encodeURIComponent("Please log in to RozPage first, then tap Connect Facebook again.") } });
   if (!account) return fail("Please log in first.", 401);
   if (path === "/api/me") return json({ account: publicAccount(account), license: licenseFor(account), brand: brand(), plans: plans() });
   if (path === "/api/logout") {
@@ -460,6 +497,143 @@ async function api(req, path) {
     db.query("UPDATE license_keys SET status='active', account_id=?, activated_at=?, expires_at=? WHERE id=?").run(account.id, now(), expires, row.id);
     audit("key_activated", `${account.contact} · ${row.plan_key}`);
     return json({ ok: true, license: licenseFor(account), message: "Key accepted. Your app is open now." });
+  }
+
+  // ---- Connect Facebook (Facebook Login; no token copy/paste) ----
+  // One Facebook ID can bring many Pages: after Allow, every Page from that
+  // ID is listed with checkboxes + Select All, and each selected Page gets
+  // its own Page card (own source, own times). Another Facebook ID can be
+  // connected later the same way. Page tokens stay encrypted on the server
+  // and are never sent to the browser or written to logs.
+  const sameOrigin = () => {
+    const origin = req.headers.get("origin");
+    if (!origin) return true;
+    try { return new URL(origin).host === (req.headers.get("x-forwarded-host") || req.headers.get("host") || new URL(req.url).host); } catch { return false; }
+  };
+  const fbRedirect = (params) => new Response(null, { status: 302, headers: { location: `/?${new URLSearchParams(params)}` } });
+  if (path === "/api/facebook/status") {
+    const cfg = facebookConfig();
+    const out = { configured: !!cfg };
+    if (ownerOnly()) {
+      out.appId = cfg?.appId || "";
+      out.secretSaved = !!cfg;
+      out.source = cfg?.source || null;
+      out.redirectUri = facebookRedirectUri(req);
+    }
+    return json(out);
+  }
+  if (path === "/api/facebook/connect/start" && req.method === "POST") {
+    if (!sameOrigin()) return fail("Please start Connect Facebook from inside RozPage.", 403);
+    if (!needActive(account)) return fail("Your license is not active. Enter your key first, then connect Facebook.", 403);
+    const cfg = facebookConfig();
+    if (!cfg) return fail(fbSetupMessage, 409);
+    db.query("DELETE FROM fb_oauth_states WHERE expires_at<?").run(now());
+    const state = randomBytes(32).toString("base64url");
+    db.query("INSERT INTO fb_oauth_states(state_hash,account_id,session_id,expires_at,created_at) VALUES(?,?,?,?,?)")
+      .run(sha256(state), account.id, auth.session.id, now() + 10 * 60000, now());
+    const url = `${FB_DIALOG}?${new URLSearchParams({
+      client_id: cfg.appId, redirect_uri: facebookRedirectUri(req), state,
+      scope: FB_SCOPES, response_type: "code",
+    })}`;
+    return json({ url });
+  }
+  if (path === "/api/facebook/connect/callback") {
+    const url = new URL(req.url);
+    const state = url.searchParams.get("state") || "";
+    const row = state ? db.query("SELECT * FROM fb_oauth_states WHERE state_hash=?").get(sha256(state)) : null;
+    if (!row || row.account_id !== account.id || row.session_id !== auth.session.id || row.expires_at < now())
+      return fbRedirect({ fb: "error", msg: "That Facebook connection link expired or does not match your RozPage login. Tap Connect Facebook and try again." });
+    db.query("DELETE FROM fb_oauth_states WHERE state_hash=?").run(row.state_hash);
+    if (url.searchParams.get("error"))
+      return fbRedirect({ fb: "error", msg: "Facebook connection was cancelled. No Page was added. You can tap Connect Facebook again." });
+    const code = url.searchParams.get("code") || "";
+    const cfg = facebookConfig();
+    if (!code || !cfg) return fbRedirect({ fb: "error", msg: fbSetupMessage });
+    try {
+      const redirectUri = facebookRedirectUri(req);
+      const short = await graphJson(`${GRAPH}/oauth/access_token?${new URLSearchParams({
+        client_id: cfg.appId, client_secret: cfg.appSecret, redirect_uri: redirectUri, code,
+      })}`);
+      if (!short.access_token) throw new Error("Facebook did not return a login token. Tap Connect Facebook and try again.");
+      const long = await graphJson(`${GRAPH}/oauth/access_token?${new URLSearchParams({
+        grant_type: "fb_exchange_token", client_id: cfg.appId, client_secret: cfg.appSecret, fb_exchange_token: short.access_token,
+      })}`);
+      const userToken = long.access_token || short.access_token;
+      const found = [];
+      let next = `${GRAPH}/me/accounts?fields=id,name,category,access_token&limit=100`;
+      for (let hop = 0; next && hop < 10; hop++) {
+        const data = await graphJson(next, { headers: { authorization: `Bearer ${userToken}` } });
+        for (const p of data.data || []) if (p.id && p.access_token) found.push(p);
+        next = data.paging?.next || null;
+      }
+      if (!found.length)
+        return fbRedirect({ fb: "error", msg: "Facebook login worked, but no Page was found for this Facebook ID. Use the Facebook ID that is admin of your Pages, and select your Pages on the Facebook Allow screen." });
+      db.query("DELETE FROM fb_pending_pages WHERE account_id=?").run(account.id);
+      for (const p of found) {
+        db.query(`INSERT INTO fb_pending_pages(account_id,page_id,name,category,token_enc,token_last4,expires_at,created_at)
+          VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_id,page_id) DO UPDATE SET name=excluded.name, category=excluded.category,
+          token_enc=excluded.token_enc, token_last4=excluded.token_last4, expires_at=excluded.expires_at`)
+          .run(account.id, String(p.id), String(p.name || "Facebook Page").slice(0, 120), p.category || null,
+            encryptToken(String(p.access_token)), String(p.access_token).slice(-4), now() + 30 * 60000, now());
+      }
+      logActivity(account.id, "facebook", `Facebook login done. ${found.length} Page(s) found — choose which Pages to add.`);
+      return fbRedirect({ fb: "choose" });
+    } catch (e) {
+      const message = String(e.message || e).replace(/access_token=[^&\s]+/gi, "access_token=hidden").slice(0, 400);
+      return fbRedirect({ fb: "error", msg: `Facebook connection did not finish. ${message}` });
+    }
+  }
+  if (path === "/api/facebook/pending") {
+    db.query("DELETE FROM fb_pending_pages WHERE expires_at<?").run(now());
+    const lic = licenseFor(account);
+    const existing = new Set(db.query("SELECT page_id FROM pages WHERE account_id=?").all(account.id).map((r) => r.page_id));
+    return json({
+      pages: db.query("SELECT id,page_id,name,category,expires_at FROM fb_pending_pages WHERE account_id=? ORDER BY name").all(account.id)
+        .map((p) => ({ ...p, alreadyAdded: existing.has(p.page_id) })),
+      currentPages: existing.size, maxPages: lic.maxPages, planName: lic.planName || "",
+    });
+  }
+  if (path === "/api/facebook/pending/clear" && req.method === "POST") {
+    if (!sameOrigin()) return fail("Please do this from inside RozPage.", 403);
+    db.query("DELETE FROM fb_pending_pages WHERE account_id=?").run(account.id);
+    return json({ ok: true });
+  }
+  if (path === "/api/facebook/pending/select" && req.method === "POST") {
+    if (!sameOrigin()) return fail("Please do this from inside RozPage.", 403);
+    if (!needActive(account)) return fail("Your license is not active. Enter your key first, then connect Facebook.", 403);
+    const wanted = [...new Set((Array.isArray(body.pageIds) ? body.pageIds : []).map(String))];
+    if (!wanted.length) return fail("Tick at least one Page, then tap Connect selected Pages.");
+    db.query("DELETE FROM fb_pending_pages WHERE expires_at<?").run(now());
+    const pending = wanted.map((id) => db.query("SELECT * FROM fb_pending_pages WHERE account_id=? AND page_id=?").get(account.id, id));
+    if (pending.some((p) => !p)) return fail("That Page list expired. Tap Connect Facebook again and choose your Pages.");
+    const lic = licenseFor(account);
+    const current = db.query("SELECT COUNT(*) n FROM pages WHERE account_id=?").get(account.id).n;
+    const newOnes = pending.filter((p) => !db.query("SELECT id FROM pages WHERE account_id=? AND page_id=?").get(account.id, p.page_id));
+    if (current + newOnes.length > lic.maxPages)
+      return fail(`Your ${lic.planName} plan allows ${lic.maxPages} Pages. You already have ${current}, so you can add ${Math.max(0, lic.maxPages - current)} more now. Untick some Pages, or ask the seller to upgrade your plan. Nothing was added.`);
+    const made = [];
+    for (const p of pending) {
+      const existing = db.query("SELECT * FROM pages WHERE account_id=? AND page_id=?").get(account.id, p.page_id);
+      if (existing) {
+        db.query("UPDATE pages SET label=?, fb_name=?, token_enc=?, token_last4=?, last_test_status='not_tested' WHERE id=?")
+          .run(p.name, p.name, p.token_enc, p.token_last4, existing.id);
+        made.push(existing.id);
+      } else {
+        const info = db.query("INSERT INTO pages(account_id,label,page_id,token_enc,token_last4,fb_name,created_at) VALUES(?,?,?,?,?,?,?)")
+          .run(account.id, p.name, p.page_id, p.token_enc, p.token_last4, p.name, now());
+        made.push(Number(info.lastInsertRowid));
+      }
+      db.query("DELETE FROM fb_pending_pages WHERE id=?").run(p.id);
+    }
+    const results = [];
+    for (const id of made) {
+      const page = db.query("SELECT * FROM pages WHERE id=?").get(id);
+      const test = await testPageToken(page);
+      results.push({ page: pageView(db.query("SELECT * FROM pages WHERE id=?").get(id)), test });
+    }
+    const okCount = results.filter((r) => r.test.ok).length;
+    logActivity(account.id, "facebook", `${made.length} Page(s) connected with Facebook login. ${okCount} tested OK.`);
+    return json({ ok: true, pages: results, message: `${made.length} Page(s) connected. ${okCount} tested OK. Now give each Page its own source and times in Step 2.` });
   }
 
   // ---- Customer workspace ----
@@ -653,6 +827,29 @@ async function api(req, path) {
         return json({ ok: true });
       }
       return json({ keys: db.query(`SELECT k.*, a.name customer_name, a.contact customer_contact FROM license_keys k LEFT JOIN accounts a ON a.id=k.account_id ORDER BY k.id DESC LIMIT 500`).all() });
+    }
+    if (path === "/api/admin/facebook") {
+      if (req.method === "POST") {
+        if (body.clear) {
+          setSetting("facebook_app", null);
+          audit("facebook_app_cleared", "");
+          return json({ ok: true, configured: false, secretSaved: false, redirectUri: facebookRedirectUri(req) });
+        }
+        const appId = String(body.appId || "").trim();
+        const appSecret = String(body.appSecret || "").trim();
+        if (!/^\d{5,30}$/.test(appId)) return fail("Type the Meta App ID (numbers only).");
+        const existing = facebookConfig();
+        if (!appSecret && !existing) return fail("Paste the Meta App Secret. It is encrypted and never shown again.");
+        if (appSecret && appSecret.length < 10) return fail("That App Secret looks too short. Copy the full secret from your Meta app.");
+        setSetting("facebook_app", {
+          appId,
+          secretEnc: appSecret ? encryptToken(appSecret) : getSetting("facebook_app", {}).secretEnc,
+        });
+        audit("facebook_app_saved", `App ID ending ${appId.slice(-4)}`);
+        return json({ ok: true, configured: true, appId, secretSaved: true, redirectUri: facebookRedirectUri(req), message: "Meta app saved. Now tap Connect Facebook in My App." });
+      }
+      const cfg = facebookConfig();
+      return json({ configured: !!cfg, appId: cfg?.appId || "", secretSaved: !!cfg, source: cfg?.source || null, redirectUri: facebookRedirectUri(req) });
     }
     if (path === "/api/admin/settings" && req.method === "POST") {
       if (body.brand) setSetting("brand", { ...brand(), ...body.brand });
