@@ -501,7 +501,13 @@ async function adminView(){
   if(ADMIN_TAB==="tiktok"){const f=await api("/api/admin/tiktok");
     body=`<div class="card"><h2>TikTok Setup (Owner only)</h2>
     <p>This one TikTok developer app powers the <strong>Connect TikTok</strong> button for you and your customers. Customers never see the Client Secret.</p>
-    <p class="${f.configured?"good":"warn"}">${f.configured?"TikTok app saved. Connect TikTok is ready for login.":"TikTok app not saved yet. Connect TikTok will say setup is needed."}</p>
+    <p class="${f.configured&&!f.keyProblem?"good":"warn"}">${f.configured?(f.keyProblem?"TikTok app is saved, but the saved Client Key looks wrong: "+esc(f.keyProblem):"TikTok app saved. Connect TikTok is ready for login."):"TikTok app not saved yet. Connect TikTok will say setup is needed."}</p>
+    ${f.clientKeyMask?`<p class="note"><strong>Saved Client Key check: ${esc(f.clientKeyMask.display)}</strong><br>Compare only the first 2 and last 2 letters and the number of characters with the Client key in TikTok Credentials. Do not send a screenshot of Credentials. If they do not match, paste the correct key below and save again.</p>`:""}
+    <h3>If TikTok says \u201ccorrect client_key\u201d, check these 4 things</h3>
+    <ol><li>Use the <strong>Production</strong> app credentials, <strong>not Sandbox</strong>. Sandbox keys will not log in real accounts.</li>
+    <li>The saved key check above must match TikTok Credentials: same first 2 letters, same last 2 letters, same length.</li>
+    <li>Login Kit (Web) Redirect URI in TikTok must be exactly the Step 1 link below, nothing extra.</li>
+    <li>In TikTok for Developers, tap <strong>Save</strong> after every change. Submit for review is separate: login can be tested before approval, but public posting needs TikTok review + Direct Post audit.</li></ol>
     <p class="warn">Before TikTok audits this app, posts are private (Only me), posting accounts must be private, and at most 5 users can post in 24 hours. Public automatic posting needs TikTok app review + Direct Post audit.</p>
     <div id="a-msg"></div>
     <h3>Do this in TikTok for Developers</h3>
@@ -513,7 +519,8 @@ async function adminView(){
     <label>Step 1 — Copy this Redirect URI into Login Kit</label>
     <input id="tt-redirect" readonly value="${esc(f.redirectUri)}">
     <button class="wide" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.querySelector('#tt-redirect').value);this.textContent='Copied ✓'">Copy Redirect URI</button>
-    <label>Step 2 — TikTok Client Key</label><input id="tt-clientkey" autocomplete="off" value="${esc(f.clientKey)}" placeholder="Paste the Client Key">
+    <label>Step 2 — TikTok Client Key</label><input id="tt-clientkey" autocomplete="off" value="" placeholder="${f.clientKeyMask?"Saved ("+esc(f.clientKeyMask.display)+") — leave empty to keep it, or paste a new key":"Paste the short Client Key code only"}">
+    <p class="dim">One short code, no spaces. Extra spaces, line breaks or quotes around it are cleaned automatically when you save.</p>
     <label>Step 3 — TikTok Client Secret</label><input id="tt-secret" type="password" autocomplete="off" placeholder="${f.secretSaved?"Saved — leave empty to keep it, or paste a new secret":"Paste the Client Secret — encrypted, never shown again"}">
     <button class="primary wide" onclick="saveTikTokApp()">Save TikTok app</button>
     ${f.source==="env"?`<p class="dim">Note: this server also has TikTok app settings in its environment variables, and those are used first.</p>`:""}

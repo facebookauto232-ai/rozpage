@@ -414,13 +414,46 @@ const TT_API = process.env.TIKTOK_API_BASE || "https://open.tiktokapis.com";
 const TT_AUTH = process.env.TIKTOK_AUTH_BASE || "https://www.tiktok.com/v2/auth/authorize/";
 const TT_SCOPES = "user.info.basic,video.publish";
 const ttSetupMessage = "TikTok app setup is needed first. The Owner must save the TikTok Client Key and Client Secret in Admin → TikTok Setup. Then tap Connect TikTok again.";
+// Pasted credentials often arrive with spaces, line breaks or quotes around
+// them (phone copy/paste). Clean those off on save AND on every use, so an
+// already-saved dirty value heals itself without re-pasting.
+function cleanCredential(v) {
+  let x = String(v ?? "").replace(/[\u200B-\u200D\uFEFF]/g, "");
+  for (let i = 0; i < 4; i++) {
+    const y = x.trim().replace(/^[\s"'`\u201C\u201D\u2018\u2019]+/, "").replace(/[\s"'`\u201C\u201D\u2018\u2019]+$/, "");
+    if (y === x) break;
+    x = y;
+  }
+  return x.trim();
+}
+function tiktokKeyProblem(key) {
+  if (!key) return "Paste the TikTok Client Key from your Production app Credentials. It is one short code with no spaces.";
+  if (/\s/.test(key)) return "That Client Key has spaces inside it, so it looks like copied page text, not the key. Copy only the short Client key code from TikTok Credentials (Production app, not Sandbox) and paste only that.";
+  if (key.length < 8) return "That Client Key looks too short. Copy the full short Client key code from TikTok Credentials (Production app, not Sandbox).";
+  if (key.length > 64) return "That Client Key is too long, so it looks like copied page text, not the key. The Client key is one short code. Copy only that code from TikTok Credentials (Production app, not Sandbox).";
+  if (/https?:|www\.|\.com|client[_ ]?key|client[_ ]?secret/i.test(key)) return "That looks like a link or label text, not the Client Key. Copy only the short Client key code from TikTok Credentials (Production app, not Sandbox).";
+  return null;
+}
+function tiktokSecretProblem(secret) {
+  if (/\s/.test(secret)) return "That Client Secret has spaces inside it, so it looks like copied page text. Copy only the secret code from TikTok Credentials (Production app, not Sandbox). Never send it in chat.";
+  if (secret.length < 10) return "That Client Secret looks too short. Copy the full secret from your TikTok Production app Credentials. Never send it in chat.";
+  if (secret.length > 200) return "That Client Secret is too long, so it looks like copied page text. Copy only the secret code from TikTok Credentials (Production app, not Sandbox).";
+  return null;
+}
+// Masked compare helper: length + first 2 + last 2 only. Never the full key.
+function tiktokKeyMask(key) {
+  const k = cleanCredential(key);
+  if (!k) return null;
+  return { length: k.length, first2: k.slice(0, 2), last2: k.slice(-2),
+    display: `${k.slice(0, 2)}\u2022\u2022\u2022\u2022${k.slice(-2)} (${k.length} characters)` };
+}
 function tiktokConfig() {
-  const envKey = String(process.env.TIKTOK_CLIENT_KEY || "").trim();
-  const envSecret = String(process.env.TIKTOK_CLIENT_SECRET || "").trim();
+  const envKey = cleanCredential(process.env.TIKTOK_CLIENT_KEY || "");
+  const envSecret = cleanCredential(process.env.TIKTOK_CLIENT_SECRET || "");
   if (envKey && envSecret) return { clientKey: envKey, clientSecret: envSecret, source: "env" };
   const saved = getSetting("tiktok_app", null);
   if (saved?.clientKey && saved?.secretEnc) {
-    try { return { clientKey: String(saved.clientKey), clientSecret: decryptToken(saved.secretEnc), source: "admin" }; } catch { return null; }
+    try { return { clientKey: cleanCredential(saved.clientKey), clientSecret: cleanCredential(decryptToken(saved.secretEnc)), source: "admin" }; } catch { return null; }
   }
   return null;
 }
@@ -1019,7 +1052,7 @@ async function api(req, path) {
   if (path === "/api/tiktok/status") {
     const cfg = tiktokConfig();
     const out = { configured: !!cfg, auditNote: "Before TikTok audits this app, posts are private (Only me), posting accounts must be private, and at most 5 users can post in 24 hours. Public automatic posting starts after TikTok app review + Direct Post audit." };
-    if (ownerOnly()) { out.clientKey = cfg?.clientKey || ""; out.secretSaved = !!cfg; out.source = cfg?.source || null; out.redirectUri = tiktokRedirectUri(req); }
+    if (ownerOnly()) { out.clientKeyMask = tiktokKeyMask(cfg?.clientKey || ""); out.keyProblem = cfg ? tiktokKeyProblem(cfg.clientKey) : null; out.secretSaved = !!cfg; out.source = cfg?.source || null; out.redirectUri = tiktokRedirectUri(req); }
     return json(out);
   }
   if (path === "/api/tiktok/connect/start" && req.method === "POST") {
@@ -1027,6 +1060,8 @@ async function api(req, path) {
     if (!needActive(account)) return fail("Your license is not active. Enter your key first, then connect TikTok.", 403);
     const cfg = tiktokConfig();
     if (!cfg) return fail(ttSetupMessage, 409);
+    const keyProblem = tiktokKeyProblem(cfg.clientKey);
+    if (keyProblem) return fail(`TikTok will reject this Client Key. Owner: open Admin \u2192 TikTok Setup and fix it. ${keyProblem}`, 409);
     db.query("DELETE FROM tt_oauth_states WHERE expires_at<?").run(now());
     const state = randomBytes(32).toString("base64url");
     db.query("INSERT INTO tt_oauth_states(state_hash,account_id,session_id,expires_at,created_at) VALUES(?,?,?,?,?)")
@@ -1507,19 +1542,22 @@ async function api(req, path) {
           audit("tiktok_app_cleared", "");
           return json({ ok: true, configured: false, secretSaved: false, redirectUri: tiktokRedirectUri(req) });
         }
-        const clientKey = String(body.clientKey || "").trim();
-        const clientSecret = String(body.clientSecret || "").trim();
-        if (clientKey.length < 8 || clientKey.length > 100 || /\s/.test(clientKey)) return fail("Paste the full TikTok Client Key (no spaces).");
         const existing = tiktokConfig();
+        // Empty box = keep the saved value (the full key is never shown back).
+        const clientKey = cleanCredential(body.clientKey || "") || (existing?.clientKey || "");
+        const clientSecret = cleanCredential(body.clientSecret || "");
+        const keyProblem = tiktokKeyProblem(clientKey);
+        if (keyProblem) return fail(keyProblem);
         if (!clientSecret && !existing) return fail("Paste the TikTok Client Secret. It is encrypted and never shown again.");
-        if (clientSecret && clientSecret.length < 10) return fail("That Client Secret looks too short. Copy the full secret from your TikTok app.");
+        if (clientSecret) { const sp = tiktokSecretProblem(clientSecret); if (sp) return fail(sp); }
         setSetting("tiktok_app", { clientKey, secretEnc: clientSecret ? encryptToken(clientSecret) : getSetting("tiktok_app", {}).secretEnc });
-        audit("tiktok_app_saved", `Client Key ending ${clientKey.slice(-4)}`);
-        return json({ ok: true, configured: true, clientKey, secretSaved: true, redirectUri: tiktokRedirectUri(req),
-          message: "TikTok app saved. Now tap Connect TikTok in My App. Before TikTok audit, posts stay private (Only me)." });
+        const mask = tiktokKeyMask(clientKey);
+        audit("tiktok_app_saved", `Client Key ${mask.display}`);
+        return json({ ok: true, configured: true, clientKeyMask: mask, secretSaved: true, redirectUri: tiktokRedirectUri(req),
+          message: `TikTok app saved. Saved Client Key check: ${mask.display}. Compare the first 2 and last 2 letters with TikTok Credentials (Production app). If they match, tap Connect TikTok in My App.` });
       }
       const cfg = tiktokConfig();
-      return json({ configured: !!cfg, clientKey: cfg?.clientKey || "", secretSaved: !!cfg, source: cfg?.source || null, redirectUri: tiktokRedirectUri(req) });
+      return json({ configured: !!cfg, clientKeyMask: tiktokKeyMask(cfg?.clientKey || ""), keyProblem: cfg ? tiktokKeyProblem(cfg.clientKey) : null, secretSaved: !!cfg, source: cfg?.source || null, redirectUri: tiktokRedirectUri(req) });
     }
     if (path === "/api/admin/settings" && req.method === "POST") {
       if (body.brand) setSetting("brand", { ...brand(), ...body.brand });
