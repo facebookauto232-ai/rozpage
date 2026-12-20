@@ -1387,6 +1387,27 @@ async function api(req, path) {
 // Static website + server
 // ---------------------------------------------------------------------------
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".webmanifest": "application/manifest+json", ".json": "application/json", ".svg": "image/svg+xml" };
+const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function legalPage(kind) {
+  const isTerms = kind === "terms";
+  const title = isTerms ? "Terms of Service" : "Privacy Policy";
+  const name = brand().name || "RozPage";
+  const text = String(getSetting(kind, "") || "").trim() ||
+    (isTerms
+      ? `${name} helps creators connect their own social media accounts and schedule their own videos. By using ${name} you agree to post only content you own or have permission to post, and to follow the rules of each platform you connect.`
+      : `${name} stores your account details and the access tokens for the social media accounts you connect, encrypted on the server, only so it can post the videos you schedule. We never sell your data. You can disconnect an account at any time inside ${name}.`);
+  const body = text.split(/\n{2,}/).map((p) => `<p>${escHtml(p).replace(/\n/g, "<br>")}</p>`).join("\n");
+  return new Response(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escHtml(title)} — ${escHtml(name)}</title>
+<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#0b1220;color:#e8eef7;line-height:1.65}main{max-width:760px;margin:0 auto;padding:28px 20px 48px}h1{font-size:28px;margin:8px 0 18px}p{white-space:normal;margin:0 0 14px}a{color:#5aa2ff}.back{display:inline-block;margin-bottom:10px}</style>
+</head><body><main>
+<a class="back" href="/">← Back to ${escHtml(name)}</a>
+<h1>${escHtml(title)}</h1>
+${body}
+<p><a href="/terms">Terms of Service</a> · <a href="/privacy">Privacy Policy</a></p>
+</main></body></html>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
+}
 Bun.serve({
   port: PORT,
   hostname: "0.0.0.0",
@@ -1396,6 +1417,8 @@ Bun.serve({
       try { return await api(req, url.pathname); }
       catch (e) { console.error(e); return fail("Something went wrong on the server. Please try again.", 500); }
     }
+    if (url.pathname === "/terms" || url.pathname === "/terms/") return legalPage("terms");
+    if (url.pathname === "/privacy" || url.pathname === "/privacy/") return legalPage("privacy");
     const clean = url.pathname === "/" ? "/index.html" : url.pathname.replace(/\.\.+/g, "");
     const file = Bun.file(join("./public", clean));
     if (await file.exists()) return new Response(file, { headers: { "content-type": TYPES[extname(clean)] || "application/octet-stream", "cache-control": clean.endsWith(".html") ? "no-cache" : "public, max-age=86400" } });
