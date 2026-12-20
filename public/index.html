@@ -209,12 +209,10 @@ async function appView(){
   <div class="card"><h1>Assalam o Alaikum, ${esc(ME.account.name)}</h1>
   <p><span class="pill">${esc(lic.planName||"")} plan</span> <span class="pill">${lic.lifetime?"Lifetime":(lic.daysLeft??"")+" days left"}</span>
   <span class="pill">${w.pages.length} / ${lic.maxPages>9999?"∞":lic.maxPages} Pages</span></p>
-  <p class="dim">The worker checks every 5 minutes, day and night. You can close this app.</p></div>
-
-  <div class="card"><h2>Your dashboard</h2>
+  <h2>Your dashboard</h2>
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:10px;text-align:center">
   ${[["Facebook IDs",(w.facebookIdentities||[]).filter(i=>i.status==="connected").length],["Pages",w.fbCounts.total],["Running",w.fbCounts.running],["Paused",w.fbCounts.paused],["Problem",w.fbCounts.problem],["Scheduled",w.fbCounts.scheduled],["Posted",w.fbCounts.posted],["Failed",w.fbCounts.failed]].map(([l,n])=>`<div class="note" style="margin:0"><div style="font-size:30px;font-weight:800">${n}</div><small>${l}</small></div>`).join("")}
-  </div><p class="dim">Tap a filter below to see only those Pages. Everything in plain words — no technical steps for you.</p></div>
+  </div></div>
   <div class="card"><h2>Step 1 — Connect Facebook ID</h2>
   <p><strong>Market style, no token:</strong> tap Connect Facebook ID, log in with one Facebook ID, select its Pages, tap Allow. Every selected Page gets its own card below with its own source and times. One ID can bring 10 Pages, another ID can bring 10 more — connect ID after ID until all 200–300 Pages are here.</p>
   <div id="fb-err"></div>
@@ -241,7 +239,7 @@ async function appView(){
   <div class="row">${[["all","All Pages",w.fbCounts.total],["running","Running",w.fbCounts.running],["paused","Paused",w.fbCounts.paused],["problem","Problem",w.fbCounts.problem],["disconnected","Disconnected",w.pages.filter(p=>p.connectionStatus==="disconnected").length]].map(([k,l,n])=>`<button class="tab ${FB_FILTER===k?"on":""}" onclick="FB_FILTER='${k}';FB_PAGE=1;render()">${l} (${n})</button>`).join("")}</div>
   <p class="dim">Waiting ${w.fbCounts.waiting} · Scheduled ${w.fbCounts.scheduled} · Posted ${w.fbCounts.posted} · Failed ${w.fbCounts.failed} videos</p>
   <input placeholder="Search Page name or Page ID…" value="${esc(FB_SEARCH)}" oninput="FB_SEARCH=this.value;FB_PAGE=1;render()">
-  <div class="note"><h3>Fast setup for many Pages</h3>
+  <details class="note"><summary><strong>Fast setup for many Pages</strong> — tap to open</summary>
   <p class="dim">Tick Pages below, then set one plan for all ticked Pages. Or paste Page = source lines and check the preview first.</p>
   <div class="row"><span class="grow"><label>Videos/day</label><select id="bulk-perday"><option>1</option><option>2</option><option selected>3</option></select></span>
   <span class="grow"><label>Time 1</label><input type="time" id="bulk-t1" value="09:00"></span>
@@ -254,11 +252,19 @@ async function appView(){
   <textarea id="bulk-sources" rows="5" placeholder="Motivation Page = https://www.tiktok.com/@account1&#10;Funny Page = https://www.tiktok.com/@account2"></textarea>
   <div class="row"><button class="grow" onclick="bulkSources(false)">Check preview</button>
   <button class="primary grow" onclick="bulkSources(true)">Save good lines</button></div>
-  <div id="bulk-out">${FB_BULK_PREVIEW?bulkPreviewHtml():""}</div></div>
+  <div id="bulk-out">${FB_BULK_PREVIEW?bulkPreviewHtml():""}</div></details>
   <div id="fb-pages">${fbPagesHtml(w)}</div>
-  <p class="dim">Honest note: this standalone package downloads TikTok video links you paste in Step 3 (and direct .mp4 links). Automatic TikTok/YouTube/Instagram profile scanning is not in this package yet. Only post your own videos, or videos you have permission to post.</p></div>
+  <p class="dim">Only post your own videos, or videos you have permission to post.</p></div>
   <div id="queue-box"></div>
-  <div class="card"><h2>Activity</h2>${w.activity.map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join("")||`<p class="dim">Nothing yet.</p>`}</div>`);
+  <div class="card"><h2>TikTok accounts</h2>
+  <div id="tt-err"></div>
+  ${tt.configured?`<p class="dim">Connect each TikTok account once. Every account has its own videos, caption and times below. Before TikTok approves this app, posts stay private (Only me).</p>`
+    :`<p class="warn">Connect TikTok is installed, but it will not work until the owner TikTok app setup is saved.${ME.account.role==="owner"?" Open Admin → TikTok Setup.":""}</p>`}
+  <button class="primary wide" style="font-size:18px;padding:15px" onclick="connectTikTok()">${(w.tiktokAccounts||[]).length?"Connect another TikTok account":"Connect TikTok"}</button>
+  ${(w.tiktokAccounts||[]).map(a=>`<details class="note" style="margin-top:10px"><summary><strong>${esc(a.display_name)}</strong> — ${a.plan_status==="running"?"Uploading ON":"Paused"} · Posted ${a.counts.posted||0} · Failed ${a.counts.failed||0}</summary>${ttCard(a)}</details>`).join("")
+    ||`<p class="dim">No TikTok account connected yet.</p>`}
+  </div>
+  <div class="card"><h2>History</h2>${w.activity.slice(0,10).map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join("")||`<p class="dim">Nothing yet.</p>`}</div>`);
   if(QUEUE_SOURCE)openQueue(QUEUE_SOURCE,true);
 }
 
@@ -288,9 +294,9 @@ function fbPageCard(w,p){
   <input id="src-input-${p.id}" placeholder="https://www.tiktok.com/@youraccount" value="${esc(src?src.input:"")}">
   <div class="row"><span class="grow"><label>Videos/day</label><select id="src-perday-${p.id}" onchange="drawPageTimes(${p.id})">
     ${[1,2,3].map(n=>`<option ${perDay===n?"selected":""}>${n}</option>`).join("")}</select></span>
-  <span class="grow"><label>Mode</label><select id="src-mode-${p.id}">
+  </div><details><summary>More options</summary><label>Mode</label><select id="src-mode-${p.id}">
     <option value="facebook" ${!src||src.schedule_mode==="facebook"?"selected":""}>25-day Facebook scheduling</option>
-    <option value="daily" ${src&&src.schedule_mode==="daily"?"selected":""}>Daily posting</option></select></span></div>
+    <option value="daily" ${src&&src.schedule_mode==="daily"?"selected":""}>Daily posting</option></select></details>
   <div id="src-times-${p.id}">${times.slice(0,perDay).map((t,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="src-time-${p.id}" value="${esc(t)}">`).join("")}</div>
   <label>Fixed hashtags (auto title + hashtags)</label>
   <input id="src-tags-${p.id}" placeholder="#motivation #pakistan" value="${esc(src?src.fixed_hashtags:"")}">
