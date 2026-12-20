@@ -36,6 +36,7 @@ small{color:var(--dim)}pre{white-space:pre-wrap;background:var(--alt);padding:10
 <script>
 const $=s=>document.querySelector(s), app=$("#app");
 let PUB=null, ME=null, VIEW="home", QUEUE_SOURCE=null, QUEUE=[];
+let FB_SEARCH="", FB_FILTER="all", FB_PAGE=1, FB_SELECTED=new Set(), FB_COLLAPSED=new Set(), FB_BULK_PREVIEW=null, PEND_SEARCH="";
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(path,body){
   const r=await fetch(path,{method:body?"POST":"GET",headers:{"content-type":"application/json"},body:body?JSON.stringify(body):undefined});
@@ -57,14 +58,14 @@ function shell(inner){
       :`<button onclick="go('login')">Log in</button><button class="primary" onclick="go('signup')">Create account</button>`}
   </div><div style="height:14px"></div>
   ${FLASH?`<div class="card note">${esc(FLASH)}</div>`:""}${inner}
-  <p class="dim" style="text-align:center"><a href="#" onclick="go('terms');return false">Terms</a> · <a href="#" onclick="go('privacy');return false">Privacy</a>${b.supportEmail?` · ${esc(b.supportEmail)}`:""}</p>`;
+  <p class="dim" style="text-align:center"><a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/data-deletion">Data Deletion</a>${b.supportEmail?` · ${esc(b.supportEmail)}`:""}</p>`;
   FLASH="";
 }
 function go(v){VIEW=v;render();window.scrollTo(0,0)}
 async function boot(){
   const q=new URLSearchParams(location.search);
-  if(q.get("fb")==="choose")FLASH="Facebook login done. Tick your Pages below, then tap Connect selected Pages.";
-  if(q.get("fb")==="error")FLASH=q.get("msg")||"Facebook connection did not finish. Tap Connect Facebook and try again.";
+  if(q.get("fb")==="choose")FLASH="Facebook ID login done. Tick your Pages below, then tap Connect selected Pages.";
+  if(q.get("fb")==="error")FLASH=q.get("msg")||"Facebook connection did not finish. Tap Connect Facebook ID and try again.";
   if(q.get("fb"))history.replaceState(null,"","/");
   if(q.get("tt")==="connected")FLASH=q.get("msg")||"TikTok account connected.";
   if(q.get("tt")==="error")FLASH=q.get("msg")||"TikTok connection did not finish. Tap Connect TikTok and try again.";
@@ -88,7 +89,7 @@ function home(){
   const b=PUB.brand;
   shell(`
   <div class="card"><h1>Your Facebook Pages, posted every day — by themselves.</h1>
-  <p>Connect each Page with its own token, give it your videos and your times, and ${esc(b.name)} schedules them on Facebook up to 25 days ahead. Close the app. The server keeps working.</p>
+  <p>Connect your Facebook ID, select your Pages, give every Page its own source and times, and ${esc(b.name)} schedules them on Facebook up to 25 days ahead. No Page token to find or paste. Close the app. The server keeps working.</p>
   <ol><li>Tap a plan below — WhatsApp opens with that plan already written.</li>
   <li>Pay the seller (or ask for the free trial). You get your personal key.</li>
   <li>Come back here, create your account, enter the key once. Done.</li></ol>
@@ -210,77 +211,159 @@ async function appView(){
   <span class="pill">${w.pages.length} / ${lic.maxPages>9999?"∞":lic.maxPages} Pages</span></p>
   <p class="dim">The worker checks every 5 minutes, day and night. You can close this app.</p></div>
 
-  <div class="card"><h2>Step 1 — Your Facebook Pages</h2>
-  <p><strong>Easy way:</strong> log in with one Facebook ID, select all your Pages from that ID, and RozPage makes one card for each Page. No access token to copy or paste. You can connect another Facebook ID later the same way.</p>
+  <div class="card"><h2>Your dashboard</h2>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:10px;text-align:center">
+  ${[["Facebook IDs",(w.facebookIdentities||[]).filter(i=>i.status==="connected").length],["Pages",w.fbCounts.total],["Running",w.fbCounts.running],["Paused",w.fbCounts.paused],["Problem",w.fbCounts.problem],["Scheduled",w.fbCounts.scheduled],["Posted",w.fbCounts.posted],["Failed",w.fbCounts.failed]].map(([l,n])=>`<div class="note" style="margin:0"><div style="font-size:30px;font-weight:800">${n}</div><small>${l}</small></div>`).join("")}
+  </div><p class="dim">Tap a filter below to see only those Pages. Everything in plain words — no technical steps for you.</p></div>
+  <div class="card"><h2>Step 1 — Connect Facebook ID</h2>
+  <p><strong>Market style, no token:</strong> tap Connect Facebook ID, log in with one Facebook ID, select its Pages, tap Allow. Every selected Page gets its own card below with its own source and times. One ID can bring 10 Pages, another ID can bring 10 more — connect ID after ID until all 200–300 Pages are here.</p>
   <div id="fb-err"></div>
-  ${pend.pages.length?`<div class="note"><h3>Choose your Pages</h3>
-    <p class="dim">These Pages came from your Facebook login. Tick the Pages you want in RozPage. Your plan: ${pend.currentPages} / ${pend.maxPages>9999?"∞":pend.maxPages} Pages used.</p>
-    <label><input type="checkbox" id="fb-all" checked onchange="document.querySelectorAll('.fb-pick').forEach(x=>x.checked=this.checked)"> <strong>Select All Pages</strong></label>
-    ${pend.pages.map(p=>`<label style="font-weight:400"><input type="checkbox" class="fb-pick" value="${esc(p.page_id)}" checked> <strong>${esc(p.name)}</strong> <span class="pill">${esc(p.page_id)}</span>${p.category?` <span class="pill">${esc(p.category)}</span>`:""}${p.alreadyAdded?` <span class="pill">already in RozPage — will refresh</span>`:""}</label>`).join("")}
+  ${fb.configured?`<p class="good">Meta app setup is saved. Connect Facebook ID is ready for login.</p>`
+    :`<p class="warn">Connect Facebook ID is installed, but it will not work until the owner Meta app setup is saved.${ME.account.role==="owner"?" Open Admin → Facebook Setup and save your Meta App ID and App Secret. Then this button will work.":" Ask the seller to finish Meta app setup. Then this button will work."}</p>`}
+  <button class="primary wide" style="font-size:19px;padding:16px" onclick="connectFacebook()">${(w.facebookIdentities||[]).length?"Connect another Facebook ID":"Connect Facebook ID"}</button>
+  ${pend.pages.length?`<div class="note"><h3>Choose Pages from ${esc(pend.pages[0].fb_user_name||"this Facebook ID")}</h3>
+    <p class="dim">Tick the Pages you want in RozPage. Your plan: ${pend.currentPages} / ${pend.maxPages>9999?"∞":pend.maxPages} Pages used.</p>
+    <input placeholder="Search these Pages…" value="${esc(PEND_SEARCH)}" oninput="PEND_SEARCH=this.value;render()">
+    <label><input type="checkbox" id="fb-all" checked onchange="document.querySelectorAll('.fb-pick').forEach(x=>x.checked=this.checked)"> <strong>Select All Pages shown</strong></label>
+    ${pend.pages.filter(p=>!PEND_SEARCH||p.name.toLowerCase().includes(PEND_SEARCH.toLowerCase())||String(p.page_id).includes(PEND_SEARCH)).map(p=>`<label style="font-weight:400"><input type="checkbox" class="fb-pick" value="${esc(p.page_id)}" checked> <strong>${esc(p.name)}</strong> <span class="pill">${esc(p.page_id)}</span>${p.category?` <span class="pill">${esc(p.category)}</span>`:""}${p.alreadyAdded?` <span class="pill">already in RozPage — will refresh</span>`:""}</label>`).join("")}
     <button class="primary wide" onclick="connectSelected()">Connect selected Pages</button>
     <button class="wide" onclick="clearPending()">Cancel</button></div>`:""}
-  <button class="primary wide" style="font-size:19px;padding:16px" ${fb.configured?"":`disabled aria-disabled="true"`} onclick="connectFacebook()">Connect Facebook</button>
-  ${fb.configured?`<p class="dim">Tap Connect Facebook, log in with your Facebook ID, select your Pages, and tap Allow. Then come back here and tick your Pages.</p>`
-    :`<p class="warn">Meta app setup is needed first.${ME.account.role==="owner"?" Open Admin → Facebook Setup and save your Meta App ID and App Secret. Then this button will work.":" Ask the seller to finish Meta app setup. Then this button will work."}</p>`}
-  <h3>Your connected Pages</h3>
-  ${w.pages.map(p=>`<div class="item"><strong>${esc(p.label)}</strong> <span class="pill">${esc(p.page_id)}</span> <span class="pill">token ••••${esc(p.token_last4)}</span><br>
-    <span class="${p.last_test_status==="connected"?"good":p.last_test_status==="failed"?"bad":"warn"}">${esc(p.last_test_message||"Not tested yet")}</span>
-    <div class="row"><button onclick="testPage(${p.id})">Test connection</button><button class="danger" onclick="deletePage(${p.id})">Delete</button></div></div>`).join("")||`<p class="dim">No Page yet. Add Page 1 below.</p>`}
-  <h3>Or add one Page manually</h3>
-  <div id="page-err"></div>
-  <label>Page name</label><input id="p-label" placeholder="Page 1 — Motivation">
-  <label>Page ID (numbers only)</label><input id="p-id" inputmode="numeric">
-  <label>Page access token</label><input id="p-token" type="password" autocomplete="off" placeholder="Paste the full token — it is encrypted and never shown again">
-  <button class="primary wide" onclick="savePage()">Save Page &amp; test token</button>
-  <p class="dim">Use a long-lasting Page token. A normal Graph API Explorer token lasts only 1–2 hours — scheduling will stop when it expires, and this screen will show Facebook's exact reason.</p></div>
+  <h3>Connected Facebook IDs (${(w.facebookIdentities||[]).filter(i=>i.status==="connected").length})</h3>
+  ${(w.facebookIdentities||[]).map(i=>`<div class="item"><div class="row">${i.avatarUrl?`<img class="avatar" src="${esc(i.avatarUrl)}" alt="">`:""}
+    <span class="grow"><strong>${esc(i.name)}</strong><br><span class="pill">${i.connectedPages} Page(s) connected</span>
+    <span class="pill">${esc(i.status)}</span><br><small>Connected ${when(i.connectedAt)} · Last login ${when(i.lastConnectedAt)}</small></span></div>
+    <div class="row"><button class="grow" onclick="connectFacebook()">Reconnect / Refresh Pages</button>
+    ${i.status==="connected"?`<button class="danger grow" onclick="disconnectFbId(${i.id},'${esc(i.name).replace(/'/g,"")}')">Disconnect ID</button>`:""}</div></div>`).join("")
+    ||`<p class="dim">No Facebook ID connected yet.</p>`}
+  </div>
 
-  <div class="card"><h2>Step 1B — Your TikTok accounts</h2>
-  <p><strong>Easy way:</strong> tap Connect TikTok, log in with TikTok Account 1, and tap Allow. RozPage makes one card for that account. Then tap Connect TikTok again for Account 2, 3, and more. Each account gets its own videos, caption, and times. No password or token to copy.</p>
-  <p class="dim">If the same TikTok account opens again, log out of TikTok in your browser first, then connect the next account.</p>
-  <div id="tt-err"></div>
-  <button class="black wide" style="font-size:19px;padding:16px" ${tt.configured?"":`disabled aria-disabled="true"`} onclick="connectTikTok()">Connect TikTok</button>
-  ${tt.configured?`<p class="dim">After Allow, your TikTok card appears below. Add videos, choose privacy yourself, tick the agreement, and tap Start uploading.</p>`
-    :`<p class="warn">TikTok app setup is needed first.${ME.account.role==="owner"?" Open Admin → TikTok Setup and save your TikTok Client Key and Client Secret. Then this button will work.":" Ask the seller to finish TikTok app setup. Then this button will work."}</p>`}
-  <p class="warn">Before TikTok audits this app, posts are private (Only me), posting accounts must be private, and at most 5 users can post in 24 hours. Public automatic posting starts after TikTok app review + Direct Post audit.</p>
-  <h3>Your connected TikTok accounts (${(w.tiktokAccounts||[]).length} / ${lic.maxPages>9999?"∞":lic.maxPages})</h3>
-  ${(w.tiktokAccounts||[]).map(ttCard).join("")||`<p class="dim">No TikTok account yet.</p>`}
-  <p class="dim">This version posts TikTok video links and direct .mp4 links you paste on each card. It does not scan a TikTok profile by itself yet.</p></div>
-
-  <div class="card"><h2>Step 2 — Source &amp; posting plan</h2>
-  ${w.sources.map(s=>`<div class="item"><strong>${esc(pageName(s.page_row_id))}</strong> ← ${esc(s.account_name||s.input)}<br>
-    <span class="pill">${esc(s.platform)}</span> <span class="pill">${s.videos_per_day}/day at ${esc((s.times||[]).join(", "))}</span>
-    <span class="pill">${s.schedule_mode==="facebook"?"25-day Facebook scheduling":"Daily posting"}</span>
-    <span class="pill">${esc(s.status)}</span><br>
-    <small>Waiting ${s.counts.waiting||0} · Scheduled ${s.counts.scheduled||0} · Posted ${s.counts.posted||0} · Failed ${s.counts.failed||0}${s.nextAt?` · Next ${when(s.nextAt)}`:""}</small>
-    ${s.problem_message?`<p class="bad">${esc(s.problem_message)}</p>`:""}
-    <div class="row"><button class="primary" onclick="openQueue(${s.id})">Videos &amp; queue</button>
-    <button onclick="runNow(${s.id})">Schedule / post next batch now</button>
-    <button onclick="sourceStatus(${s.id},'${s.status==="paused"?"running":"paused"}')">${s.status==="paused"?"Resume":"Pause"}</button></div></div>`).join("")||`<p class="dim">No source yet.</p>`}
-  <div id="src-err"></div>
-  <label>Which Page?</label><select id="s-page">${w.pages.map(p=>`<option value="${p.id}">${esc(p.label)}</option>`).join("")}</select>
-  <label>Source link (your TikTok / YouTube / Instagram account)</label><input id="s-input" placeholder="https://www.tiktok.com/@youraccount">
-  <label>Source name (optional)</label><input id="s-name">
-  <label>Videos per day</label><select id="s-perday" onchange="drawTimes()"><option>1</option><option>2</option><option selected>3</option><option>4</option></select>
-  <div id="s-times"></div>
-  <label>Start date</label><input id="s-start" type="date" value="${new Date().toISOString().slice(0,10)}">
-  <label>Mode</label><select id="s-mode"><option value="facebook">Schedule on Facebook, 25 days ahead (best)</option><option value="daily">Server posts when the time comes</option></select>
-  <label>Fixed hashtags (optional)</label><input id="s-tags" placeholder="#motivation #pakistan">
-  <button class="primary wide" onclick="saveSource()">Save source &amp; plan</button>
-  <p class="dim">Honest note: this standalone package downloads TikTok video links you paste in Step 3 (and direct .mp4 links). Automatic TikTok/YouTube/Instagram profile scanning is not in this package yet.</p></div>
+  <div class="card"><h2>Step 2 — Your Pages, sources &amp; times</h2>
+  <div class="row">${[["all","All Pages",w.fbCounts.total],["running","Running",w.fbCounts.running],["paused","Paused",w.fbCounts.paused],["problem","Problem",w.fbCounts.problem],["disconnected","Disconnected",w.pages.filter(p=>p.connectionStatus==="disconnected").length]].map(([k,l,n])=>`<button class="tab ${FB_FILTER===k?"on":""}" onclick="FB_FILTER='${k}';FB_PAGE=1;render()">${l} (${n})</button>`).join("")}</div>
+  <p class="dim">Waiting ${w.fbCounts.waiting} · Scheduled ${w.fbCounts.scheduled} · Posted ${w.fbCounts.posted} · Failed ${w.fbCounts.failed} videos</p>
+  <input placeholder="Search Page name or Page ID…" value="${esc(FB_SEARCH)}" oninput="FB_SEARCH=this.value;FB_PAGE=1;render()">
+  <div class="note"><h3>Fast setup for many Pages</h3>
+  <p class="dim">Tick Pages below, then set one plan for all ticked Pages. Or paste Page = source lines and check the preview first.</p>
+  <div class="row"><span class="grow"><label>Videos/day</label><select id="bulk-perday"><option>1</option><option>2</option><option selected>3</option></select></span>
+  <span class="grow"><label>Time 1</label><input type="time" id="bulk-t1" value="09:00"></span>
+  <span class="grow"><label>Time 2</label><input type="time" id="bulk-t2" value="14:00"></span>
+  <span class="grow"><label>Time 3</label><input type="time" id="bulk-t3" value="19:00"></span></div>
+  <div class="row"><button class="grow" onclick="bulkPlan('save')">Apply plan to ticked Pages</button>
+  <button class="green grow" onclick="bulkPlan('start')">Start ticked Pages</button>
+  <button class="grow" onclick="bulkPlan('pause')">Pause ticked Pages</button></div>
+  <label>Bulk sources — one line per Page: Page name = source link</label>
+  <textarea id="bulk-sources" rows="5" placeholder="Motivation Page = https://www.tiktok.com/@account1&#10;Funny Page = https://www.tiktok.com/@account2"></textarea>
+  <div class="row"><button class="grow" onclick="bulkSources(false)">Check preview</button>
+  <button class="primary grow" onclick="bulkSources(true)">Save good lines</button></div>
+  <div id="bulk-out">${FB_BULK_PREVIEW?bulkPreviewHtml():""}</div></div>
+  <div id="fb-pages">${fbPagesHtml(w)}</div>
+  <p class="dim">Honest note: this standalone package downloads TikTok video links you paste in Step 3 (and direct .mp4 links). Automatic TikTok/YouTube/Instagram profile scanning is not in this package yet. Only post your own videos, or videos you have permission to post.</p></div>
   <div id="queue-box"></div>
   <div class="card"><h2>Activity</h2>${w.activity.map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join("")||`<p class="dim">Nothing yet.</p>`}</div>`);
-  drawTimes();
   if(QUEUE_SOURCE)openQueue(QUEUE_SOURCE,true);
 }
-function drawTimes(){
-  const n=Number($("#s-perday")?.value||3), d=["09:00","14:00","19:00","21:00"];
-  $("#s-times").innerHTML=Array.from({length:n},(_,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="s-time" value="${d[i]||"19:00"}">`).join("");
+
+function fbSourceOf(w,pageId){return (w.sources||[]).find(x=>x.page_row_id===pageId)}
+function fbFiltered(w){
+  return w.pages.filter(p=>{
+    if(FB_SEARCH&&!(p.label.toLowerCase().includes(FB_SEARCH.toLowerCase())||String(p.page_id).includes(FB_SEARCH)))return false;
+    const src=fbSourceOf(w,p.id);
+    if(FB_FILTER==="running")return src&&src.status==="running";
+    if(FB_FILTER==="paused")return src&&src.status==="paused";
+    if(FB_FILTER==="problem")return p.last_test_status==="failed"||(src&&src.problem_message);
+    if(FB_FILTER==="disconnected")return p.connectionStatus==="disconnected";
+    return true;
+  });
+}
+function fbPageCard(w,p){
+  const src=fbSourceOf(w,p.id);
+  const perDay=src?src.videos_per_day:3, times=src?(src.times||["19:00"]):["09:00","14:00","19:00"];
+  const disc=p.connectionStatus==="disconnected";
+  return `<div class="item"><label style="font-weight:400"><input type="checkbox" class="fb-sel" value="${p.id}" ${FB_SELECTED.has(p.id)?"checked":""} onchange="fbToggleSel(${p.id},this.checked)"> <strong>${esc(p.label)}</strong></label>
+  <span class="pill">${esc(p.page_id)}</span>${p.category?` <span class="pill">${esc(p.category)}</span>`:""}
+  <span class="pill">${disc?"Disconnected":src?esc(src.status):"Needs source"}</span><br>
+  <span class="${p.last_test_status==="connected"?"good":p.last_test_status==="failed"?"bad":"warn"}">${esc(p.last_test_message||"Not tested yet")}</span>
+  ${src?`<br><small>Waiting ${src.counts.waiting||0} · Scheduled ${src.counts.scheduled||0} · Posted ${src.counts.posted||0} · Failed ${src.counts.failed||0}${src.nextAt?` · Next ${when(src.nextAt)}`:""}</small>
+  ${src.problem_message?`<p class="bad">${esc(src.problem_message)}</p>`:""}`:""}
+  <label>Own source link for this Page</label>
+  <input id="src-input-${p.id}" placeholder="https://www.tiktok.com/@youraccount" value="${esc(src?src.input:"")}">
+  <div class="row"><span class="grow"><label>Videos/day</label><select id="src-perday-${p.id}" onchange="drawPageTimes(${p.id})">
+    ${[1,2,3].map(n=>`<option ${perDay===n?"selected":""}>${n}</option>`).join("")}</select></span>
+  <span class="grow"><label>Mode</label><select id="src-mode-${p.id}">
+    <option value="facebook" ${!src||src.schedule_mode==="facebook"?"selected":""}>25-day Facebook scheduling</option>
+    <option value="daily" ${src&&src.schedule_mode==="daily"?"selected":""}>Daily posting</option></select></span></div>
+  <div id="src-times-${p.id}">${times.slice(0,perDay).map((t,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="src-time-${p.id}" value="${esc(t)}">`).join("")}</div>
+  <label>Fixed hashtags (auto title + hashtags)</label>
+  <input id="src-tags-${p.id}" placeholder="#motivation #pakistan" value="${esc(src?src.fixed_hashtags:"")}">
+  <div class="row"><button class="primary grow" onclick="savePageSource(${p.id},${src?src.id:"null"})">Save source &amp; plan</button>
+  ${src?`<button class="grow" onclick="sourceStatus(${src.id},'${src.status==="paused"?"running":"paused"}')">${src.status==="paused"?"Start":"Pause"}</button>
+  <button class="grow" onclick="runNow(${src.id})">Post / schedule next now</button>
+  <button class="grow" onclick="openQueue(${src.id})">Videos &amp; queue</button>`:""}
+  <button class="grow" onclick="testPage(${p.id})">Test connection</button>
+  <button class="danger grow" onclick="deletePage(${p.id})">Remove Page</button></div></div>`;
+}
+function fbPagesHtml(w){
+  const list=fbFiltered(w), per=20, pages=Math.max(1,Math.ceil(list.length/per));
+  if(FB_PAGE>pages)FB_PAGE=pages;
+  const slice=list.slice((FB_PAGE-1)*per,FB_PAGE*per);
+  const groups=new Map();
+  for(const p of slice){const k=p.fb_user_id||"unknown";if(!groups.has(k))groups.set(k,[]);groups.get(k).push(p)}
+  let html=`<p class="dim">Showing ${slice.length} of ${list.length} Pages (page ${FB_PAGE} of ${pages}). Tick Pages for fast setup.</p>
+  <label><input type="checkbox" onchange="fbSelectShown(this.checked)"> <strong>Tick all Pages shown</strong></label>`;
+  for(const [k,ps] of groups){
+    const name=ps[0].fb_user_name||"Facebook ID not recorded — reconnect that ID to refresh";
+    const total=w.pages.filter(p=>(p.fb_user_id||"unknown")===k).length;
+    const collapsed=FB_COLLAPSED.has(k);
+    html+=`<div class="note" style="margin:10px 0"><div class="row">${ps[0].fb_user_avatar?`<img class="avatar" src="${esc(ps[0].fb_user_avatar)}" alt="">`:""}
+    <span class="grow"><strong>${esc(name)}</strong><br><small>${total} Page(s) from this ID</small></span>
+    <button onclick="fbCollapse('${esc(k)}')">${collapsed?"Show Pages":"Hide Pages"}</button></div>
+    ${collapsed?"":ps.map(p=>fbPageCard(w,p)).join("")}</div>`;
+  }
+  if(!list.length)html+=`<p class="dim">No Pages match. Connect a Facebook ID above, or clear the search/filter.</p>`;
+  html+=`<div class="row"><button class="grow" ${FB_PAGE<=1?"disabled":""} onclick="FB_PAGE--;render()">← Previous 20</button>
+  <button class="grow" ${FB_PAGE>=pages?"disabled":""} onclick="FB_PAGE++;render()">Next 20 →</button></div>`;
+  return html;
+}
+function fbCollapse(k){FB_COLLAPSED.has(k)?FB_COLLAPSED.delete(k):FB_COLLAPSED.add(k);render()}
+function fbToggleSel(id,on){on?FB_SELECTED.add(id):FB_SELECTED.delete(id)}
+function fbSelectShown(on){document.querySelectorAll(".fb-sel").forEach(x=>{x.checked=on;fbToggleSel(Number(x.value),on)})}
+function drawPageTimes(id){
+  const n=Number($("#src-perday-"+id)?.value||3), d=["09:00","14:00","19:00"];
+  const old=[...document.querySelectorAll(".src-time-"+id)].map(x=>x.value);
+  $("#src-times-"+id).innerHTML=Array.from({length:n},(_,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="src-time-${id}" value="${old[i]||d[i]}">`).join("");
+}
+async function savePageSource(pageId,sourceId){
+  try{const d=await api("/api/sources",{id:sourceId||undefined,pageRowId:pageId,input:$("#src-input-"+pageId).value,
+    videosPerDay:Number($("#src-perday-"+pageId).value),times:[...document.querySelectorAll(".src-time-"+pageId)].map(x=>x.value),
+    startDate:new Date().toISOString().slice(0,10),scheduleMode:$("#src-mode-"+pageId).value,
+    fixedHashtags:$("#src-tags-"+pageId).value,tzOffsetMinutes:-new Date().getTimezoneOffset(),safeMode:true});
+  QUEUE_SOURCE=d.source.id;FLASH=[d.warning,d.note].filter(Boolean).join(" ");render()}
+  catch(e){FLASH=e.message;render()}
+}
+async function bulkPlan(action){
+  const pageIds=[...FB_SELECTED];
+  if(!pageIds.length){FLASH="Tick at least one Page first.";return render()}
+  try{const d=await api("/api/pages/bulk-plan",{pageIds,action,videosPerDay:Number($("#bulk-perday").value),
+    times:[$("#bulk-t1").value,$("#bulk-t2").value,$("#bulk-t3").value]});FLASH=d.message;render()}
+  catch(e){FLASH=e.message;render()}
+}
+function bulkPreviewHtml(){
+  const d=FB_BULK_PREVIEW;if(!d)return "";
+  return `<p><span class="pill">Good ${d.summary.good}</span> <span class="pill">Duplicate ${d.summary.duplicate}</span> <span class="pill">Bad ${d.summary.bad}</span></p>
+  ${d.warning?`<p class="warn">${esc(d.warning)}</p>`:""}
+  ${d.rows.map(r=>`<div class="item"><span class="pill">${esc(r.status)}</span> Line ${r.line}: ${esc(r.text)}<br><small>${esc(r.reason)}</small></div>`).join("")}`;
+}
+async function bulkSources(apply){
+  try{const d=await api("/api/pages/bulk-sources",{text:$("#bulk-sources").value,apply});
+    if(apply){FB_BULK_PREVIEW=null;FLASH=d.message;render()}
+    else{FB_BULK_PREVIEW=d;$("#bulk-out").innerHTML=bulkPreviewHtml()}}
+  catch(e){$("#bulk-out").innerHTML=errBox(e)}
+}
+async function disconnectFbId(id,name){
+  if(!confirm("Disconnect Facebook ID "+name+"? Its Page connections are removed and uploading pauses. Posted history is kept. You can reconnect this ID any time."))return;
+  try{const d=await api("/api/facebook/disconnect-id",{id,confirm:true});FLASH=d.message;render()}
+  catch(e){FLASH=e.message;render()}
 }
 async function activate(){try{const d=await api("/api/activate",{code:$("#key").value});ME=await api("/api/me");FLASH=d.message;render()}catch(e){$("#act-err").innerHTML=errBox(e)}}
-async function savePage(){
-  try{const d=await api("/api/pages",{label:$("#p-label").value,pageId:$("#p-id").value,token:$("#p-token").value});
-  FLASH=d.test?d.test.message:"Page saved.";render()}catch(e){$("#page-err").innerHTML=errBox(e)}
-}
 async function connectFacebook(){
   try{const d=await api("/api/facebook/connect/start",{});location.href=d.url}
   catch(e){$("#fb-err").innerHTML=errBox(e)}
@@ -322,13 +405,6 @@ async function connectSelected(){
 async function clearPending(){await api("/api/facebook/pending/clear",{});FLASH="Cancelled. No Page was added. Tap Connect Facebook when you are ready.";render()}
 async function testPage(id){const d=await api("/api/pages/test",{id});FLASH=d.message;render()}
 async function deletePage(id){if(confirm("Delete this Page, its source and queue? Videos already on Facebook stay on Facebook.")){await api("/api/pages/delete",{id});QUEUE_SOURCE=null;render()}}
-async function saveSource(){
-  try{const d=await api("/api/sources",{pageRowId:Number($("#s-page").value),input:$("#s-input").value,accountName:$("#s-name").value,
-    videosPerDay:Number($("#s-perday").value),times:[...document.querySelectorAll(".s-time")].map(x=>x.value),
-    startDate:$("#s-start").value,scheduleMode:$("#s-mode").value,fixedHashtags:$("#s-tags").value,
-    tzOffsetMinutes:-new Date().getTimezoneOffset(),safeMode:true});
-  QUEUE_SOURCE=d.source.id;FLASH=[d.warning,d.note].filter(Boolean).join(" ");render()}catch(e){$("#src-err").innerHTML=errBox(e)}
-}
 async function sourceStatus(id,status){await api("/api/sources/status",{id,status});render()}
 async function runNow(id){FLASH="Working… downloading and uploading can take a minute.";try{const d=await api("/api/queue/run",{sourceId:id});FLASH=d.message+(d.results?.length?" "+d.results.map(r=>r.ok?r.status+" ✓":("failed: "+(r.error||""))).join(" · "):"")}catch(e){FLASH=e.message}QUEUE_SOURCE=id;render()}
 async function openQueue(id,keep){
@@ -366,7 +442,7 @@ async function adminView(){
     ${[["Customers",d.customers],["Active keys",d.activeKeys],["Unused keys",d.unusedKeys],["Pages",d.pages],["Scheduled",d.scheduled],["Posted",d.posted],["Waiting",d.waiting],["Failed",d.failed]].map(([k,v])=>`<div class="plan"><div class="price">${v}</div>${k}</div>`).join("")}</div>
     <h3>Recent admin activity</h3>${d.audit.map(a=>`<div class="item"><small>${when(a.created_at)}</small> ${esc(a.action)} ${esc(a.detail)}</div>`).join("")||"<p class=dim>Nothing yet.</p>"}</div>`}
   if(ADMIN_TAB==="customers"){const d=await api("/api/admin/customers");
-    body=`<div class="card"><h2>Customers</h2><p class="dim">You see counts only — never a customer's password or full Facebook token.</p><div id="a-msg"></div>
+    body=`<div class="card"><h2>Customers</h2><p class="dim">You see counts only — never a customer's password or secret connection data.</p><div id="a-msg"></div>
     ${d.customers.map(c=>`<div class="item"><strong>${esc(c.name)}</strong> ${esc(c.contact)}<br>
       <span class="pill">${esc(c.license.planName||"no key")} · ${esc(c.license.status)}${c.license.daysLeft!=null?` · ${c.license.daysLeft}d left`:""}</span>
       <span class="pill">${c.pages} Pages</span><span class="pill">${c.devices} devices</span><span class="pill">${esc(c.status)}</span><br>
@@ -393,8 +469,19 @@ async function adminView(){
       <button onclick="keyAction(${k.id},'${k.status==="blocked"?"unblock":"block"}')">${k.status==="blocked"?"Unblock":"Block"}</button></div></div>`).join("")||"<p class=dim>No keys yet.</p>"}</div>`}
   if(ADMIN_TAB==="facebook"){const f=await api("/api/admin/facebook");
     body=`<div class="card"><h2>Facebook Setup (Owner only)</h2>
-    <p>This one Meta app powers the <strong>Connect Facebook</strong> button for you and your customers. Customers never see the App Secret.</p>
-    <p class="${f.configured?"good":"warn"}">${f.configured?"Meta app saved. Connect Facebook is ready.":"Meta app not saved yet. Connect Facebook will say setup is needed."}</p>
+    <p>This one Meta app powers the <strong>Connect Facebook ID</strong> button for you and your customers. Customers never see the App Secret.</p>
+    <p class="${f.configured?"good":"warn"}">${f.configured?"Meta app saved. Connect Facebook ID is ready for login.":"Connect Facebook ID is installed, but it will not work until this Meta app setup is saved."}</p>
+    <h3>Owner checklist — one time only</h3>
+    <ol><li>Finish Meta developer verification once, slowly. If Meta warns to slow down and no SMS code comes, stop — do not tap Send Verification again and do not add a credit card.</li>
+    <li>Create the Meta app, connect your business portfolio, add Facebook Login.</li>
+    <li>Paste the Redirect URI below into Facebook Login → Settings → Valid OAuth Redirect URIs.</li>
+    <li>In the Meta app settings, set Privacy Policy URL, Terms of Service URL and Data Deletion Instructions URL from the links below.</li>
+    <li>Save App ID + App Secret here. Customers never do this — they only tap Connect Facebook ID, log in, select Pages, Allow.</li>
+    <li>Test with your own Facebook ID first. Then submit for Meta App Review (pages_show_list, pages_read_engagement, pages_manage_posts) with a screencast showing: Connect Facebook ID → login → select Pages → Page card with source/times → Start → scheduled post in Meta Business Suite. Use a test user / test Page if Meta asks.</li>
+    <li>Public customers can connect only after Meta approves the app. Until then, only app admins/developers/testers can log in.</li></ol>
+    <p>Terms: <a href="${esc(f.links?.terms||"/terms")}" target="_blank" rel="noopener">${esc(f.links?.terms||"/terms")}</a><br>
+    Privacy: <a href="${esc(f.links?.privacy||"/privacy")}" target="_blank" rel="noopener">${esc(f.links?.privacy||"/privacy")}</a><br>
+    Data deletion: <a href="${esc(f.links?.dataDeletion||"/data-deletion")}" target="_blank" rel="noopener">${esc(f.links?.dataDeletion||"/data-deletion")}</a></p>
     <div id="a-msg"></div>
     <label>Step 1 — Copy this Redirect URI into your Meta app</label>
     <input id="fb-redirect" readonly value="${esc(f.redirectUri)}">
@@ -404,7 +491,7 @@ async function adminView(){
     <label>Step 3 — Meta App Secret</label><input id="fb-secret" type="password" autocomplete="off" placeholder="${f.secretSaved?"Saved — leave empty to keep it, or paste a new secret":"Paste the App Secret — encrypted, never shown again"}">
     <button class="primary wide" onclick="saveFacebookApp()">Save Meta app</button>
     ${f.source==="env"?`<p class="dim">Note: this server also has Facebook app settings in its environment variables, and those are used first.</p>`:""}
-    <p class="dim">After saving, go to My App and tap the big Connect Facebook button. Log in with one Facebook ID, select your Pages, tap Allow, then tick your Pages in RozPage.</p></div>`}
+    <p class="dim">After saving, go to My App and tap the big Connect Facebook ID button. Log in with one Facebook ID, select your Pages, tap Allow, then tick your Pages in RozPage.</p></div>`}
   if(ADMIN_TAB==="tiktok"){const f=await api("/api/admin/tiktok");
     body=`<div class="card"><h2>TikTok Setup (Owner only)</h2>
     <p>This one TikTok developer app powers the <strong>Connect TikTok</strong> button for you and your customers. Customers never see the Client Secret.</p>

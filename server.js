@@ -134,7 +134,31 @@ CREATE TABLE IF NOT EXISTS tiktok_queue (
   UNIQUE(tiktok_account_id, video_url));
 CREATE INDEX IF NOT EXISTS idx_tt_queue_due ON tiktok_queue(status, scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_tt_accounts_account ON tiktok_accounts(account_id);
+CREATE TABLE IF NOT EXISTS fb_identities (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+  fb_user_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT 'Facebook ID',
+  avatar_url TEXT, status TEXT NOT NULL DEFAULT 'connected',
+  connected_at INTEGER NOT NULL, last_connected_at INTEGER NOT NULL,
+  UNIQUE(account_id, fb_user_id));
+CREATE INDEX IF NOT EXISTS idx_fb_identities_account ON fb_identities(account_id);
 `);
+// ID-first migration: Pages remember which Facebook ID they came from.
+// Existing Pages keep working and are labelled "ID not recorded" until the
+// owner reconnects that Facebook ID and refreshes them.
+function addColumn(table, col, ddl) {
+  const cols = db.query(`PRAGMA table_info(${table})`).all().map((r) => r.name);
+  if (!cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+}
+addColumn("pages", "fb_user_id", "fb_user_id TEXT");
+addColumn("pages", "fb_user_name", "fb_user_name TEXT");
+addColumn("pages", "fb_user_avatar", "fb_user_avatar TEXT");
+addColumn("pages", "category", "category TEXT");
+addColumn("pages", "connection_status", "connection_status TEXT NOT NULL DEFAULT 'connected'");
+addColumn("pages", "connected_at", "connected_at INTEGER");
+addColumn("fb_pending_pages", "fb_user_id", "fb_user_id TEXT");
+addColumn("fb_pending_pages", "fb_user_name", "fb_user_name TEXT");
+addColumn("fb_pending_pages", "fb_user_avatar", "fb_user_avatar TEXT");
+db.exec("CREATE INDEX IF NOT EXISTS idx_pages_fb_user ON pages(account_id, fb_user_id);");
 
 // First start only: load the owner's real brand / plans / Terms / Privacy
 // from config.json (exported from her RozPage Admin settings). No passwords,
@@ -276,7 +300,7 @@ function facebookRedirectUri(req) {
   const host = req.headers.get("x-forwarded-host") || req.headers.get("host") || url.host;
   return `${proto}://${host}/api/facebook/connect/callback`;
 }
-const fbSetupMessage = "Meta app setup is needed first. The Owner must save the Meta App ID and App Secret in Admin → Facebook Setup. Then tap Connect Facebook again.";
+const fbSetupMessage = "Connect Facebook ID is installed, but it will not work until the owner Meta app setup is saved in Admin → Facebook Setup. Then tap Connect Facebook ID again.";
 async function graphJson(url, init) {
   const res = await fetch(url, { signal: AbortSignal.timeout(180000), ...init });
   const data = await res.json().catch(() => ({}));
@@ -290,7 +314,7 @@ async function testPageToken(page) {
   const token = decryptToken(page.token_enc);
   try {
     const d = await graphJson(`${GRAPH}/${encodeURIComponent(page.page_id)}?fields=id,name,category`, { headers: { authorization: `Bearer ${token}` } });
-    if (String(d.id) !== String(page.page_id)) throw new Error(`Facebook returned Page ${d.id}, not ${page.page_id}. Check the Page ID and token belong together.`);
+    if (String(d.id) !== String(page.page_id)) throw new Error("Facebook returned a different Page. Reconnect this Facebook ID to refresh its Pages.");
     db.query("UPDATE pages SET fb_name=?, last_test_status='connected', last_test_message=?, last_tested_at=? WHERE id=?")
       .run(d.name || null, `Connected to “${d.name || page.label}”.`, now(), page.id);
     return { ok: true, message: `Connected to “${d.name || page.label}”.` };
@@ -354,6 +378,7 @@ async function processItem(itemId, mode) {
   const source = db.query("SELECT * FROM sources WHERE id=?").get(item.source_id);
   const page = source && db.query("SELECT * FROM pages WHERE id=?").get(source.page_row_id);
   if (!source || !page) throw new Error("The source or Page for this video no longer exists.");
+  if (page.connection_status === "disconnected") return { skipped: true, reason: "disconnected" };
   const account = db.query("SELECT * FROM accounts WHERE id=?").get(source.account_id);
   if (!account || account.status === "blocked" || licenseFor(account).status !== "active") return { skipped: true, reason: "license" };
   db.query("UPDATE queue_items SET status='working', updated_at=? WHERE id=?").run(now(), item.id);
@@ -700,8 +725,17 @@ const needActive = (account) => licenseFor(account).status === "active";
 const ownPage = (account, id) => db.query("SELECT * FROM pages WHERE id=? AND account_id=?").get(Number(id), account.id);
 const ownSource = (account, id) => db.query("SELECT * FROM sources WHERE id=? AND account_id=?").get(Number(id), account.id);
 function pageView(p) {
-  const { token_enc, ...rest } = p;
-  return rest;
+  const { token_enc, token_last4, ...rest } = p;
+  return { ...rest, fbUserId: p.fb_user_id || null, fbUserName: p.fb_user_name || null,
+    fbUserAvatar: p.fb_user_avatar || null, connectionStatus: p.connection_status || "connected" };
+}
+function fbIdentityView(r) {
+  const counts = db.query(`SELECT COUNT(*) total,
+    SUM(CASE WHEN connection_status='connected' THEN 1 ELSE 0 END) connected
+    FROM pages WHERE account_id=? AND fb_user_id=?`).get(r.account_id, r.fb_user_id);
+  return { id: r.id, fbUserId: r.fb_user_id, name: r.name, avatarUrl: r.avatar_url,
+    status: r.status, connectedAt: r.connected_at, lastConnectedAt: r.last_connected_at,
+    pagesCount: counts?.total || 0, connectedPages: counts?.connected || 0 };
 }
 function sessionCookie(s, req) {
   const secure = (req.headers.get("x-forwarded-proto") || new URL(req.url).protocol.replace(":", "")) === "https";
@@ -777,7 +811,7 @@ async function api(req, path) {
   if (!account && path === "/api/tiktok/connect/callback")
     return new Response(null, { status: 302, headers: { location: "/?tt=error&msg=" + encodeURIComponent("Please log in to RozPage first, then tap Connect TikTok again.") } });
   if (!account && path === "/api/facebook/connect/callback")
-    return new Response(null, { status: 302, headers: { location: "/?fb=error&msg=" + encodeURIComponent("Please log in to RozPage first, then tap Connect Facebook again.") } });
+    return new Response(null, { status: 302, headers: { location: "/?fb=error&msg=" + encodeURIComponent("Please log in to RozPage first, then tap Connect Facebook ID again.") } });
   if (!account) return fail("Please log in first.", 401);
   if (path === "/api/me") return json({ account: publicAccount(account), license: licenseFor(account), brand: brand(), plans: plans() });
   if (path === "/api/logout") {
@@ -826,8 +860,8 @@ async function api(req, path) {
     return json(out);
   }
   if (path === "/api/facebook/connect/start" && req.method === "POST") {
-    if (!sameOrigin()) return fail("Please start Connect Facebook from inside RozPage.", 403);
-    if (!needActive(account)) return fail("Your license is not active. Enter your key first, then connect Facebook.", 403);
+    if (!sameOrigin()) return fail("Please start Connect Facebook ID from inside RozPage.", 403);
+    if (!needActive(account)) return fail("Your license is not active. Enter your key first, then connect your Facebook ID.", 403);
     const cfg = facebookConfig();
     if (!cfg) return fail(fbSetupMessage, 409);
     db.query("DELETE FROM fb_oauth_states WHERE expires_at<?").run(now());
@@ -845,10 +879,10 @@ async function api(req, path) {
     const state = url.searchParams.get("state") || "";
     const row = state ? db.query("SELECT * FROM fb_oauth_states WHERE state_hash=?").get(sha256(state)) : null;
     if (!row || row.account_id !== account.id || row.session_id !== auth.session.id || row.expires_at < now())
-      return fbRedirect({ fb: "error", msg: "That Facebook connection link expired or does not match your RozPage login. Tap Connect Facebook and try again." });
+      return fbRedirect({ fb: "error", msg: "That Facebook connection link expired or does not match your RozPage login. Tap Connect Facebook ID and try again." });
     db.query("DELETE FROM fb_oauth_states WHERE state_hash=?").run(row.state_hash);
     if (url.searchParams.get("error"))
-      return fbRedirect({ fb: "error", msg: "Facebook connection was cancelled. No Page was added. You can tap Connect Facebook again." });
+      return fbRedirect({ fb: "error", msg: "Facebook connection was cancelled. No Page was added. You can tap Connect Facebook ID again." });
     const code = url.searchParams.get("code") || "";
     const cfg = facebookConfig();
     if (!code || !cfg) return fbRedirect({ fb: "error", msg: fbSetupMessage });
@@ -857,14 +891,28 @@ async function api(req, path) {
       const short = await graphJson(`${GRAPH}/oauth/access_token?${new URLSearchParams({
         client_id: cfg.appId, client_secret: cfg.appSecret, redirect_uri: redirectUri, code,
       })}`);
-      if (!short.access_token) throw new Error("Facebook did not return a login token. Tap Connect Facebook and try again.");
+      if (!short.access_token) throw new Error("Facebook did not return a login token. Tap Connect Facebook ID and try again.");
       const long = await graphJson(`${GRAPH}/oauth/access_token?${new URLSearchParams({
         grant_type: "fb_exchange_token", client_id: cfg.appId, client_secret: cfg.appSecret, fb_exchange_token: short.access_token,
       })}`);
       const userToken = long.access_token || short.access_token;
+      const me = await graphJson(`${GRAPH}/me?fields=id,name,picture.type(large)`, { headers: { authorization: `Bearer ${userToken}` } });
+      if (!me.id) throw new Error("Facebook did not return your Facebook ID. Tap Connect Facebook ID and try again.");
+      try {
+        const perms = await graphJson(`${GRAPH}/me/permissions`, { headers: { authorization: `Bearer ${userToken}` } });
+        const declined = (perms.data || []).filter((x) => x.status === "declined").map((x) => x.permission);
+        const needed = ["pages_show_list", "pages_manage_posts"].filter((x) => declined.includes(x));
+        if (needed.length) throw new Error(`Facebook permission was not allowed (${needed.join(", ")}). Tap Connect Facebook ID again and Allow Page access, or RozPage cannot list and post to your Pages.`);
+      } catch (e) { if (/permission was not allowed/.test(e.message)) throw e; }
+      const fbUser = { id: String(me.id), name: String(me.name || "Facebook ID").slice(0, 120),
+        avatar: me.picture?.data?.url || null };
+      db.query(`INSERT INTO fb_identities(account_id,fb_user_id,name,avatar_url,status,connected_at,last_connected_at)
+        VALUES(?,?,?,?, 'connected',?,?) ON CONFLICT(account_id,fb_user_id) DO UPDATE SET
+        name=excluded.name, avatar_url=excluded.avatar_url, status='connected', last_connected_at=excluded.last_connected_at`)
+        .run(account.id, fbUser.id, fbUser.name, fbUser.avatar, now(), now());
       const found = [];
       let next = `${GRAPH}/me/accounts?fields=id,name,category,access_token&limit=100`;
-      for (let hop = 0; next && hop < 10; hop++) {
+      for (let hop = 0; next && hop < 50; hop++) {
         const data = await graphJson(next, { headers: { authorization: `Bearer ${userToken}` } });
         for (const p of data.data || []) if (p.id && p.access_token) found.push(p);
         next = data.paging?.next || null;
@@ -873,13 +921,15 @@ async function api(req, path) {
         return fbRedirect({ fb: "error", msg: "Facebook login worked, but no Page was found for this Facebook ID. Use the Facebook ID that is admin of your Pages, and select your Pages on the Facebook Allow screen." });
       db.query("DELETE FROM fb_pending_pages WHERE account_id=?").run(account.id);
       for (const p of found) {
-        db.query(`INSERT INTO fb_pending_pages(account_id,page_id,name,category,token_enc,token_last4,expires_at,created_at)
-          VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_id,page_id) DO UPDATE SET name=excluded.name, category=excluded.category,
-          token_enc=excluded.token_enc, token_last4=excluded.token_last4, expires_at=excluded.expires_at`)
+        db.query(`INSERT INTO fb_pending_pages(account_id,page_id,name,category,token_enc,token_last4,expires_at,created_at,fb_user_id,fb_user_name,fb_user_avatar)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,page_id) DO UPDATE SET name=excluded.name, category=excluded.category,
+          token_enc=excluded.token_enc, token_last4=excluded.token_last4, expires_at=excluded.expires_at,
+          fb_user_id=excluded.fb_user_id, fb_user_name=excluded.fb_user_name, fb_user_avatar=excluded.fb_user_avatar`)
           .run(account.id, String(p.id), String(p.name || "Facebook Page").slice(0, 120), p.category || null,
-            encryptToken(String(p.access_token)), String(p.access_token).slice(-4), now() + 30 * 60000, now());
+            encryptToken(String(p.access_token)), String(p.access_token).slice(-4), now() + 30 * 60000, now(),
+            fbUser.id, fbUser.name, fbUser.avatar);
       }
-      logActivity(account.id, "facebook", `Facebook login done. ${found.length} Page(s) found — choose which Pages to add.`);
+      logActivity(account.id, "facebook", `Facebook ID connected: ${fbUser.name}. ${found.length} Page(s) found — choose which Pages to add.`);
       return fbRedirect({ fb: "choose" });
     } catch (e) {
       const message = String(e.message || e).replace(/access_token=[^&\s]+/gi, "access_token=hidden").slice(0, 400);
@@ -903,12 +953,12 @@ async function api(req, path) {
   }
   if (path === "/api/facebook/pending/select" && req.method === "POST") {
     if (!sameOrigin()) return fail("Please do this from inside RozPage.", 403);
-    if (!needActive(account)) return fail("Your license is not active. Enter your key first, then connect Facebook.", 403);
+    if (!needActive(account)) return fail("Your license is not active. Enter your key first, then connect your Facebook ID.", 403);
     const wanted = [...new Set((Array.isArray(body.pageIds) ? body.pageIds : []).map(String))];
     if (!wanted.length) return fail("Tick at least one Page, then tap Connect selected Pages.");
     db.query("DELETE FROM fb_pending_pages WHERE expires_at<?").run(now());
     const pending = wanted.map((id) => db.query("SELECT * FROM fb_pending_pages WHERE account_id=? AND page_id=?").get(account.id, id));
-    if (pending.some((p) => !p)) return fail("That Page list expired. Tap Connect Facebook again and choose your Pages.");
+    if (pending.some((p) => !p)) return fail("That Page list expired. Tap Connect Facebook ID again and choose your Pages.");
     const lic = licenseFor(account);
     const current = db.query("SELECT COUNT(*) n FROM pages WHERE account_id=?").get(account.id).n;
     const newOnes = pending.filter((p) => !db.query("SELECT id FROM pages WHERE account_id=? AND page_id=?").get(account.id, p.page_id));
@@ -918,12 +968,14 @@ async function api(req, path) {
     for (const p of pending) {
       const existing = db.query("SELECT * FROM pages WHERE account_id=? AND page_id=?").get(account.id, p.page_id);
       if (existing) {
-        db.query("UPDATE pages SET label=?, fb_name=?, token_enc=?, token_last4=?, last_test_status='not_tested' WHERE id=?")
-          .run(p.name, p.name, p.token_enc, p.token_last4, existing.id);
+        db.query(`UPDATE pages SET label=?, fb_name=?, category=?, token_enc=?, token_last4=?, last_test_status='not_tested',
+          fb_user_id=?, fb_user_name=?, fb_user_avatar=?, connection_status='connected', connected_at=? WHERE id=?`)
+          .run(p.name, p.name, p.category, p.token_enc, p.token_last4, p.fb_user_id, p.fb_user_name, p.fb_user_avatar, now(), existing.id);
         made.push(existing.id);
       } else {
-        const info = db.query("INSERT INTO pages(account_id,label,page_id,token_enc,token_last4,fb_name,created_at) VALUES(?,?,?,?,?,?,?)")
-          .run(account.id, p.name, p.page_id, p.token_enc, p.token_last4, p.name, now());
+        const info = db.query(`INSERT INTO pages(account_id,label,page_id,token_enc,token_last4,fb_name,category,fb_user_id,fb_user_name,fb_user_avatar,connection_status,connected_at,created_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?, 'connected',?,?)`)
+          .run(account.id, p.name, p.page_id, p.token_enc, p.token_last4, p.name, p.category, p.fb_user_id, p.fb_user_name, p.fb_user_avatar, now(), now());
         made.push(Number(info.lastInsertRowid));
       }
       db.query("DELETE FROM fb_pending_pages WHERE id=?").run(p.id);
@@ -939,6 +991,27 @@ async function api(req, path) {
     return json({ ok: true, pages: results, message: `${made.length} Page(s) connected. ${okCount} tested OK. Now give each Page its own source and times in Step 2.` });
   }
 
+
+  if (path === "/api/facebook/identities") {
+    return json({ identities: db.query("SELECT * FROM fb_identities WHERE account_id=? ORDER BY name").all(account.id).map(fbIdentityView) });
+  }
+  if (path === "/api/facebook/disconnect-id" && req.method === "POST") {
+    if (!sameOrigin()) return fail("Please do this from inside RozPage.", 403);
+    if (body.confirm !== true) return fail("Please confirm disconnecting this Facebook ID.");
+    const ident = db.query("SELECT * FROM fb_identities WHERE id=? AND account_id=?").get(Number(body.id), account.id);
+    if (!ident) return fail("Facebook ID not found.", 404);
+    // Remove the connection, keep Page cards + posted history for records.
+    const pageRows = db.query("SELECT id FROM pages WHERE account_id=? AND fb_user_id=?").all(account.id, ident.fb_user_id);
+    for (const p of pageRows) {
+      db.query("UPDATE sources SET status='paused', problem_message='Facebook ID disconnected. Reconnect this ID to start again.', updated_at=? WHERE page_row_id=?").run(now(), p.id);
+    }
+    db.query("UPDATE pages SET connection_status='disconnected', token_enc='', last_test_status='disconnected', last_test_message='Facebook ID disconnected. Reconnect this ID to refresh this Page.' WHERE account_id=? AND fb_user_id=?")
+      .run(account.id, ident.fb_user_id);
+    db.query("UPDATE fb_identities SET status='disconnected' WHERE id=?").run(ident.id);
+    db.query("DELETE FROM fb_pending_pages WHERE account_id=? AND fb_user_id=?").run(account.id, ident.fb_user_id);
+    logActivity(account.id, "facebook", `Facebook ID disconnected: ${ident.name}. ${pageRows.length} Page connection(s) removed; posted history kept.`);
+    return json({ ok: true, message: `${ident.name} disconnected. ${pageRows.length} Page connection(s) removed and uploading paused. Posted history is kept. Reconnect this ID any time to refresh its Pages.` });
+  }
 
   // ---- Connect TikTok (multiple accounts, one login at a time) ----
   const ttRedirect = (params) => new Response(null, { status: 302, headers: { location: `/?${new URLSearchParams(params)}` } });
@@ -1143,30 +1216,99 @@ async function api(req, path) {
       counts: Object.fromEntries(db.query("SELECT status, COUNT(*) n FROM queue_items WHERE source_id=? GROUP BY status").all(s.id).map((r) => [r.status, r.n])),
       nextAt: db.query("SELECT MIN(scheduled_at) t FROM queue_items WHERE source_id=? AND status='waiting' AND scheduled_at IS NOT NULL").get(s.id)?.t ?? null,
     }));
-    return json({ pages: pagesRows, sources: sourcesRows,
+    const fbCounts = {
+      total: pagesRows.length,
+      connected: pagesRows.filter((p) => p.connectionStatus !== "disconnected").length,
+      running: sourcesRows.filter((x) => x.status === "running").length,
+      paused: sourcesRows.filter((x) => x.status === "paused").length,
+      problem: pagesRows.filter((p) => p.last_test_status === "failed").length + sourcesRows.filter((x) => x.problem_message).length,
+      waiting: sourcesRows.reduce((n, x) => n + (x.counts.waiting || 0), 0),
+      scheduled: sourcesRows.reduce((n, x) => n + (x.counts.scheduled || 0), 0),
+      posted: sourcesRows.reduce((n, x) => n + (x.counts.posted || 0), 0),
+      failed: sourcesRows.reduce((n, x) => n + (x.counts.failed || 0), 0),
+    };
+    return json({ pages: pagesRows, sources: sourcesRows, fbCounts,
+      facebookIdentities: db.query("SELECT * FROM fb_identities WHERE account_id=? ORDER BY name").all(account.id).map(fbIdentityView),
       tiktokAccounts: db.query("SELECT * FROM tiktok_accounts WHERE account_id=? ORDER BY id").all(account.id).map(tiktokAccountView),
       license: licenseFor(account),
       activity: db.query("SELECT * FROM activity_log WHERE account_id=? ORDER BY id DESC LIMIT 50").all(account.id) });
   }
   if (path === "/api/pages" && req.method === "POST") {
+    return fail("Pages connect with a Facebook ID now. Tap Connect Facebook ID, log in, and select your Pages. There is no token to paste.", 410);
+  }
+  // Bulk plan for many Pages at once (multi-select in the UI).
+  if (path === "/api/pages/bulk-plan" && req.method === "POST") {
+    if (!sameOrigin()) return fail("Please do this from inside RozPage.", 403);
     const blocked = work(); if (blocked) return blocked;
-    const label = String(body.label || "").trim(), pageId = String(body.pageId || "").trim(), token = String(body.token || "").trim();
-    if (!label || !/^\d{5,30}$/.test(pageId)) return fail("Type the Page name and the numeric Page ID.");
-    const existing = db.query("SELECT * FROM pages WHERE account_id=? AND page_id=?").get(account.id, pageId);
-    if (!existing && token.length < 20) return fail("Paste the full Page access token.");
-    if (!existing) {
-      const count = db.query("SELECT COUNT(*) n FROM pages WHERE account_id=?").get(account.id).n;
-      const lic = licenseFor(account);
-      if (count >= lic.maxPages) return fail(`Your ${lic.planName} plan allows ${lic.maxPages} Pages. Ask the seller to upgrade your plan.`);
-      db.query("INSERT INTO pages(account_id,label,page_id,token_enc,token_last4,created_at) VALUES(?,?,?,?,?,?)")
-        .run(account.id, label.slice(0, 120), pageId, encryptToken(token), token.slice(-4), now());
-    } else if (token.length >= 20) {
-      db.query("UPDATE pages SET label=?, token_enc=?, token_last4=?, last_test_status='not_tested' WHERE id=?")
-        .run(label.slice(0, 120), encryptToken(token), token.slice(-4), existing.id);
-    } else db.query("UPDATE pages SET label=? WHERE id=?").run(label.slice(0, 120), existing.id);
-    const page = db.query("SELECT * FROM pages WHERE account_id=? AND page_id=?").get(account.id, pageId);
-    const test = body.test === false ? null : await testPageToken(page);
-    return json({ page: pageView(db.query("SELECT * FROM pages WHERE id=?").get(page.id)), test });
+    const ids = [...new Set((Array.isArray(body.pageIds) ? body.pageIds : []).map(Number))].slice(0, 1000);
+    if (!ids.length) return fail("Tick at least one Page first.");
+    const perDay = Math.min(3, Math.max(1, Number(body.videosPerDay) || 1));
+    let times = (Array.isArray(body.times) ? body.times : []).filter((t) => /^\d{2}:\d{2}$/.test(t)).slice(0, perDay);
+    while (times.length < perDay) times.push(["09:00", "14:00", "19:00"][times.length] || "19:00");
+    const action = ["start", "pause", "save"].includes(body.action) ? body.action : "save";
+    let done = 0, noSource = 0, disconnected = 0;
+    for (const id of ids) {
+      const page = ownPage(account, id); if (!page) continue;
+      if (page.connection_status === "disconnected") { disconnected++; continue; }
+      const src = db.query("SELECT * FROM sources WHERE account_id=? AND page_row_id=? ORDER BY id LIMIT 1").get(account.id, page.id);
+      if (!src) { noSource++; continue; }
+      db.query("UPDATE sources SET videos_per_day=?, times=?, status=?, problem_message=NULL, updated_at=? WHERE id=?")
+        .run(perDay, JSON.stringify(times), action === "start" ? "running" : action === "pause" ? "paused" : src.status, now(), src.id);
+      reslot(db.query("SELECT * FROM sources WHERE id=?").get(src.id));
+      done++;
+    }
+    const notes = [noSource ? `${noSource} Page(s) have no source yet — add a source first.` : "",
+      disconnected ? `${disconnected} disconnected Page(s) skipped.` : ""].filter(Boolean).join(" ");
+    return json({ ok: true, done, noSource, disconnected,
+      message: `${done} Page plan(s) ${action === "start" ? "started" : action === "pause" ? "paused" : "saved"}: ${perDay} video(s)/day at ${times.join(", ")}. ${notes}`.trim() });
+  }
+  // Bulk Page = source pairing wizard (preview first, then apply).
+  if (path === "/api/pages/bulk-sources" && req.method === "POST") {
+    if (!sameOrigin()) return fail("Please do this from inside RozPage.", 403);
+    const blocked = work(); if (blocked) return blocked;
+    const lines = String(body.text || "").split(/\n+/).map((x) => x.trim()).filter(Boolean).slice(0, 1000);
+    if (!lines.length) return fail("Paste lines like: Page name = https://www.tiktok.com/@youraccount");
+    const myPages = db.query("SELECT * FROM pages WHERE account_id=?").all(account.id);
+    const byId = new Map(myPages.map((p) => [String(p.page_id), p]));
+    const byName = new Map(myPages.map((p) => [String(p.label).toLowerCase(), p]));
+    const seenPage = new Set(), sourceUse = new Map();
+    for (const src of db.query("SELECT input FROM sources WHERE account_id=?").all(account.id))
+      sourceUse.set(src.input, (sourceUse.get(src.input) || 0) + 1);
+    const rows = lines.map((line, i) => {
+      const m = line.split(/\s*(?:=|\t|,)\s*/);
+      const left = (m[0] || "").trim(), right = (m.slice(1).join("=") || "").trim();
+      if (!left || !/^https?:\/\//.test(right))
+        return { line: i + 1, text: line, status: "bad", reason: "Use: Page name or Page ID = source link" };
+      const page = byId.get(left) || byName.get(left.toLowerCase());
+      if (!page) return { line: i + 1, text: line, status: "bad", reason: "Page not found in your connected Pages" };
+      if (seenPage.has(page.id)) return { line: i + 1, text: line, status: "duplicate", reason: `${page.label} already has a line above`, pageId: page.id, pageName: page.label, source: right };
+      seenPage.add(page.id);
+      const existing = db.query("SELECT * FROM sources WHERE account_id=? AND page_row_id=? ORDER BY id LIMIT 1").get(account.id, page.id);
+      if (existing && existing.input === right)
+        return { line: i + 1, text: line, status: "duplicate", reason: "This Page already has this source", pageId: page.id, pageName: page.label, source: right };
+      return { line: i + 1, text: line, status: "good", reason: existing ? "Will replace this Page's source" : "Ready",
+        pageId: page.id, pageName: page.label, source: right,
+        sharedSource: (sourceUse.get(right) || 0) > 0 };
+    });
+    const shared = [...new Set(rows.filter((r) => r.status === "good").map((r) => r.source))]
+      .filter((src) => rows.filter((r) => r.source === src && r.status === "good").length > 1 || (sourceUse.get(src) || 0) > 0);
+    const summary = { good: rows.filter((r) => r.status === "good").length,
+      duplicate: rows.filter((r) => r.status === "duplicate").length,
+      bad: rows.filter((r) => r.status === "bad").length, sharedSources: shared };
+    if (body.apply !== true) return json({ ok: true, preview: true, rows, summary,
+      warning: shared.length ? "Warning: the same source would feed many Pages. Facebook may treat repeated videos as reused content. Use each Page's own source where possible." : null });
+    let applied = 0;
+    for (const r of rows.filter((x) => x.status === "good")) {
+      const platform = /tiktok\.com/.test(r.source) ? "tiktok" : /youtube\.com|youtu\.be/.test(r.source) ? "youtube" : /instagram\.com/.test(r.source) ? "instagram" : "other";
+      const existing = db.query("SELECT * FROM sources WHERE account_id=? AND page_row_id=? ORDER BY id LIMIT 1").get(account.id, r.pageId);
+      if (existing) db.query("UPDATE sources SET platform=?, input=?, updated_at=? WHERE id=?").run(platform, r.source.slice(0, 500), now(), existing.id);
+      else db.query(`INSERT INTO sources(account_id,page_row_id,platform,input,videos_per_day,times,start_date,tz_offset_minutes,created_at,updated_at)
+        VALUES(?,?,?,?,1,'["19:00"]',?,300,?,?)`).run(account.id, r.pageId, platform, r.source.slice(0, 500),
+        new Date().toISOString().slice(0, 10), now(), now());
+      applied++;
+    }
+    return json({ ok: true, applied, rows, summary,
+      message: `${applied} Page source(s) saved. ${summary.duplicate} duplicate line(s) skipped, ${summary.bad} bad line(s) skipped.${shared.length ? " Warning: one source now feeds many Pages." : ""}` });
   }
   if (path === "/api/pages/test" && req.method === "POST") {
     const p = ownPage(account, body.id); if (!p) return fail("Page not found.", 404);
@@ -1185,7 +1327,7 @@ async function api(req, path) {
     const input = String(body.input || "").trim();
     if (!/^https?:\/\//.test(input)) return fail("Paste the full source link (starting with https://).");
     const platform = /tiktok\.com/.test(input) ? "tiktok" : /youtube\.com|youtu\.be/.test(input) ? "youtube" : /instagram\.com/.test(input) ? "instagram" : "other";
-    const perDay = Math.min(10, Math.max(1, Number(body.videosPerDay) || 1));
+    const perDay = Math.min(3, Math.max(1, Number(body.videosPerDay) || 1));
     let times = (Array.isArray(body.times) ? body.times : []).filter((t) => /^\d{2}:\d{2}$/.test(t)).slice(0, perDay);
     while (times.length < perDay) times.push(["09:00", "14:00", "19:00", "21:00"][times.length] || "19:00");
     // Safe Mode: warn the customer in the answer when times are under 2h apart.
@@ -1296,6 +1438,11 @@ async function api(req, path) {
         for (const s of db.query("SELECT id FROM sources WHERE account_id=?").all(a.id)) db.query("DELETE FROM queue_items WHERE source_id=?").run(s.id);
         db.query("DELETE FROM sources WHERE account_id=?").run(a.id);
         db.query("DELETE FROM pages WHERE account_id=?").run(a.id);
+        db.query("DELETE FROM fb_identities WHERE account_id=?").run(a.id);
+        db.query("DELETE FROM fb_pending_pages WHERE account_id=?").run(a.id);
+        for (const t of db.query("SELECT id FROM tiktok_accounts WHERE account_id=?").all(a.id))
+          db.query("DELETE FROM tiktok_queue WHERE tiktok_account_id=?").run(t.id);
+        db.query("DELETE FROM tiktok_accounts WHERE account_id=?").run(a.id);
         db.query("DELETE FROM sessions WHERE account_id=?").run(a.id);
         db.query("UPDATE license_keys SET account_id=NULL, status='blocked' WHERE account_id=?").run(a.id);
         db.query("DELETE FROM accounts WHERE id=?").run(a.id);
@@ -1345,10 +1492,13 @@ async function api(req, path) {
           secretEnc: appSecret ? encryptToken(appSecret) : getSetting("facebook_app", {}).secretEnc,
         });
         audit("facebook_app_saved", `App ID ending ${appId.slice(-4)}`);
-        return json({ ok: true, configured: true, appId, secretSaved: true, redirectUri: facebookRedirectUri(req), message: "Meta app saved. Now tap Connect Facebook in My App." });
+        return json({ ok: true, configured: true, appId, secretSaved: true, redirectUri: facebookRedirectUri(req), message: "Meta app saved. Now tap Connect Facebook ID in My App and log in with your Facebook ID." });
       }
       const cfg = facebookConfig();
-      return json({ configured: !!cfg, appId: cfg?.appId || "", secretSaved: !!cfg, source: cfg?.source || null, redirectUri: facebookRedirectUri(req) });
+      const base = facebookRedirectUri(req).replace("/api/facebook/connect/callback", "");
+      return json({ configured: !!cfg, appId: cfg?.appId || "", secretSaved: !!cfg, source: cfg?.source || null,
+        redirectUri: facebookRedirectUri(req), scopes: FB_SCOPES,
+        links: { terms: `${base}/terms`, privacy: `${base}/privacy`, dataDeletion: `${base}/data-deletion` } });
     }
     if (path === "/api/admin/tiktok") {
       if (req.method === "POST") {
@@ -1390,9 +1540,12 @@ const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", "
 const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function legalPage(kind) {
   const isTerms = kind === "terms";
-  const title = isTerms ? "Terms of Service" : "Privacy Policy";
+  const title = isTerms ? "Terms of Service" : kind === "data-deletion" ? "Data Deletion Instructions" : "Privacy Policy";
   const name = brand().name || "RozPage";
-  const text = String(getSetting(kind, "") || "").trim() ||
+  const support = brand().supportEmail || "";
+  const text = (kind === "data-deletion"
+    ? `${name} data deletion\n\nTo delete your ${name} data:\n\n1. Log in to ${name}.\n2. Open My App.\n3. Tap Disconnect ID beside each connected Facebook ID, and Disconnect account beside each TikTok account. This removes the connection and pauses uploading.\n4. Delete any Page card you no longer want.\n\nTo delete your whole ${name} account and all stored data (account details, connected Page and TikTok account records, sources, queues and activity history), contact the owner${support ? ` at ${support}` : " through the WhatsApp number on the sales page"} from your registered email or mobile number and ask for account deletion. The owner will delete the account from Admin and confirm to you.\n\nVideos already posted on Facebook or TikTok stay on those platforms. Delete those inside Facebook or TikTok.\n\nYou can also remove ${name} access any time in your Facebook Settings under Apps and websites, and in your TikTok account settings.`
+    : String(getSetting(kind, "") || "").trim()) ||
     (isTerms
       ? `${name} helps creators connect their own social media accounts and schedule their own videos. By using ${name} you agree to post only content you own or have permission to post, and to follow the rules of each platform you connect.`
       : `${name} stores your account details and the access tokens for the social media accounts you connect, encrypted on the server, only so it can post the videos you schedule. We never sell your data. You can disconnect an account at any time inside ${name}.`);
@@ -1405,7 +1558,7 @@ function legalPage(kind) {
 <a class="back" href="/">← Back to ${escHtml(name)}</a>
 <h1>${escHtml(title)}</h1>
 ${body}
-<p><a href="/terms">Terms of Service</a> · <a href="/privacy">Privacy Policy</a></p>
+<p><a href="/terms">Terms of Service</a> · <a href="/privacy">Privacy Policy</a> · <a href="/data-deletion">Data Deletion</a></p>
 </main></body></html>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
 }
 Bun.serve({
@@ -1419,6 +1572,7 @@ Bun.serve({
     }
     if (url.pathname === "/terms" || url.pathname === "/terms/") return legalPage("terms");
     if (url.pathname === "/privacy" || url.pathname === "/privacy/") return legalPage("privacy");
+    if (url.pathname === "/data-deletion" || url.pathname === "/data-deletion/") return legalPage("data-deletion");
     const clean = url.pathname === "/" ? "/index.html" : url.pathname.replace(/\.\.+/g, "");
     const file = Bun.file(join("./public", clean));
     if (await file.exists()) return new Response(file, { headers: { "content-type": TYPES[extname(clean)] || "application/octet-stream", "cache-control": clean.endsWith(".html") ? "no-cache" : "public, max-age=86400" } });
