@@ -12,7 +12,7 @@
 
 import { Database } from "bun:sqlite";
 import { createHash, pbkdf2Sync, randomBytes, createCipheriv, createDecipheriv, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, existsSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, writeFileSync, unlinkSync } from "node:fs";
 import { join, extname } from "node:path";
 
 const PORT = Number(process.env.PORT || 8080);
@@ -159,6 +159,9 @@ addColumn("fb_pending_pages", "fb_user_id", "fb_user_id TEXT");
 addColumn("fb_pending_pages", "fb_user_name", "fb_user_name TEXT");
 addColumn("fb_pending_pages", "fb_user_avatar", "fb_user_avatar TEXT");
 db.exec("CREATE INDEX IF NOT EXISTS idx_pages_fb_user ON pages(account_id, fb_user_id);");
+db.exec("CREATE INDEX IF NOT EXISTS idx_queue_source_status ON queue_items(source_id, status, scheduled_at);");
+db.exec("CREATE INDEX IF NOT EXISTS idx_sources_page ON sources(page_row_id);");
+db.exec("CREATE INDEX IF NOT EXISTS idx_queue_source_url ON queue_items(source_id, video_url);");
 
 // First start only: load the owner's real brand / plans / Terms / Privacy
 // from config.json (exported from her RozPage Admin settings). No passwords,
@@ -332,6 +335,284 @@ function cleanCaption(raw, fixedHashtags) {
   const tags = [...new Set([...ownTags, ...fixed, "#reels", "#fbreels", "#viral", "#trending", "#shorts"])].slice(0, 8);
   return [t || "New video", "", tags.join(" ")].join("\n").slice(0, 2000);
 }
+// ---------------------------------------------------------------------------
+// Source scanning: bring ALL short vertical videos from a source profile /
+// channel into the queue. YouTube Shorts only, TikTok videos, Instagram
+// Reels. Long / horizontal videos are skipped and counted, never silently
+// capped at 1 or 32. Pagination runs until the platform says no more.
+// ---------------------------------------------------------------------------
+addColumn("sources", "scan_status", "scan_status TEXT NOT NULL DEFAULT 'idle'");
+addColumn("sources", "scan_found", "scan_found INTEGER NOT NULL DEFAULT 0");
+addColumn("sources", "scan_added", "scan_added INTEGER NOT NULL DEFAULT 0");
+addColumn("sources", "scan_skipped_long", "scan_skipped_long INTEGER NOT NULL DEFAULT 0");
+addColumn("sources", "scan_error", "scan_error TEXT");
+addColumn("sources", "scan_at", "scan_at INTEGER");
+addColumn("queue_items", "thumbnail_url", "thumbnail_url TEXT");
+const SCAN_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36";
+async function scanFetch(url, init = {}, tries = 3) {
+  let last;
+  for (let a = 0; a < tries; a++) {
+    try { return await fetch(url, { signal: AbortSignal.timeout(60000), ...init, headers: { "user-agent": SCAN_UA, "accept-language": "en-US,en;q=0.9", ...(init.headers || {}) } }); }
+    catch (e) { last = e; await new Promise((r) => setTimeout(r, 1500 * (a + 1))); }
+  }
+  throw last;
+}
+function walkJson(o, fn) {
+  if (!o || typeof o !== "object") return;
+  fn(o);
+  for (const v of Object.values(o)) walkJson(v, fn);
+}
+// Extract short videos + next-page token from one YouTube innertube page.
+function extractYouTubePage(data) {
+  const items = []; let continuation = null;
+  walkJson(data, (o) => {
+    if (o.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token)
+      continuation = o.continuationItemRenderer.continuationEndpoint.continuationCommand.token;
+    const sl = o.shortsLockupViewModel;
+    if (sl) {
+      const id = sl.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId
+        || String(sl.entityId || "").replace("shorts-shelf-item-", "");
+      if (/^[\w-]{11}$/.test(id)) {
+        const title = String(sl.accessibilityText || "").replace(/, [\d.,]+ (thousand|million|billion)? ?views.*$/i, "").replace(/ - play Short$/i, "").trim();
+        items.push({ url: `https://www.youtube.com/shorts/${id}`, title: title || "YouTube Short", thumb: `https://i.ytimg.com/vi/${id}/hqdefault.jpg` });
+      }
+    }
+  });
+  return { items, continuation };
+}
+async function scanYouTube(input, onPage) {
+  let channelId = (input.match(/channel\/(UC[\w-]+)/) || [])[1] || null;
+  let handle = (input.match(/youtube\.com\/(@[\w.-]+)/) || [])[1] || null;
+  const pageUrl = channelId ? `https://www.youtube.com/channel/${channelId}` : handle ? `https://www.youtube.com/${handle}` : input;
+  const html = await (await scanFetch(pageUrl)).text();
+  if (!channelId) channelId = (html.match(/"externalId":"(UC[\w-]+)"/) || html.match(/channel\/(UC[\w-]+)/) || [])[1];
+  const key = (html.match(/"INNERTUBE_API_KEY":"([^"]+)"/) || [])[1];
+  if (!channelId || !key) throw new Error("YouTube channel not found from this link. Paste the channel link like https://youtube.com/@channelname and scan again.");
+  const name = (html.match(/<meta property="og:title" content="([^"]+)"/) || [])[1] || handle || "YouTube channel";
+  const browse = async (body) => {
+    const r = await scanFetch(`https://www.youtube.com/youtubei/v1/browse?key=${key}`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ context: { client: { clientName: "WEB", clientVersion: "2.20240101.00.00", hl: "en", gl: "US" } }, ...body }) });
+    if (!r.ok) throw new Error(`YouTube stopped the scan (HTTP ${r.status}). Videos found so far are saved. Tap Scan again to continue.`);
+    return r.json();
+  };
+  // Shorts tab only — long videos never enter the queue.
+  let data = await browse({ browseId: channelId, params: "EgZzaG9ydHPyBgUKA5oBAA%3D%3D" });
+  const seen = new Set(); let found = 0;
+  for (let page = 0; page < 500; page++) {
+    const { items, continuation } = extractYouTubePage(data);
+    const fresh = items.filter((x) => !seen.has(x.url) && seen.add(x.url));
+    found += fresh.length;
+    if (fresh.length) await onPage(fresh, found);
+    if (!continuation) break;
+    data = await browse({ continuation });
+  }
+  return { name, found, skippedLong: 0, note: "YouTube Shorts only. Long videos were not added." };
+}
+function tiktokItemsFrom(list, user) {
+  const out = []; let skipped = 0;
+  for (const it of list || []) {
+    const id = it.id || it.aweme_id; if (!id) continue;
+    const dur = Number(it.video?.duration || it.duration || 0);
+    const w = Number(it.video?.width || 0), h = Number(it.video?.height || 0);
+    if ((dur && dur > 180) || (w && h && w > h)) { skipped++; continue; }
+    out.push({ url: `https://www.tiktok.com/@${it.author?.uniqueId || user}/video/${id}`,
+      title: String(it.desc || "TikTok video").slice(0, 300),
+      thumb: it.video?.cover || it.video?.originCover || it.video?.dynamicCover || "" });
+  }
+  return { items: out, skipped };
+}
+async function scanTikTok(input, onPage) {
+  const user = (input.match(/tiktok\.com\/@([\w.]+)/) || [])[1];
+  if (!user) throw new Error("Paste the TikTok profile link like https://www.tiktok.com/@username and scan again.");
+  const html = await (await scanFetch(`https://www.tiktok.com/@${user}`)).text();
+  let secUid = (html.match(/"secUid":"([^"]+)"/) || [])[1];
+  const seen = new Set(); let found = 0, skippedLong = 0;
+  const emit = async (list) => {
+    const { items, skipped } = tiktokItemsFrom(list, user); skippedLong += skipped;
+    const fresh = items.filter((x) => !seen.has(x.url) && seen.add(x.url));
+    found += fresh.length; if (fresh.length) await onPage(fresh, found);
+    return fresh.length;
+  };
+  // First page is embedded in the profile page.
+  const m = html.match(/<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)<\/script>/s)
+    || html.match(/<script id="SIGI_STATE"[^>]*>(.*?)<\/script>/s);
+  if (m) { try { const j = JSON.parse(m[1]); const lists = [];
+      walkJson(j, (o) => { if (Array.isArray(o.itemList) && o.itemList[0]?.id) lists.push(o.itemList);
+        if (o.ItemModule && typeof o.ItemModule === "object") lists.push(Object.values(o.ItemModule)); });
+      for (const l of lists) await emit(l);
+    } catch { /* fall through to API */ } }
+  if (!secUid) {
+    if (found) return { name: "@" + user, found, skippedLong, note: "TikTok blocked deeper scanning from this server. Videos found are saved; tap Scan again later for more." };
+    throw new Error("TikTok blocked this profile scan from the server (no public data returned). Check the profile is public, then tap Scan again. You can also paste video links manually below.");
+  }
+  let cursor = 0;
+  for (let page = 0; page < 500; page++) {
+    const api = `https://www.tiktok.com/api/post/item_list/?aid=1988&secUid=${encodeURIComponent(secUid)}&count=35&cursor=${cursor}`;
+    const r = await scanFetch(api, { headers: { referer: `https://www.tiktok.com/@${user}` } });
+    const j = await r.json().catch(() => null);
+    const list = j?.itemList || [];
+    if (!list.length) {
+      if (page === 0 && !found) throw new Error("TikTok returned no videos for this profile from the server. It may be private or TikTok is blocking scans right now. Videos already saved stay saved; tap Scan again later, or paste video links manually.");
+      break;
+    }
+    await emit(list);
+    if (!j.hasMore) break;
+    cursor = j.cursor ?? (cursor + list.length);
+  }
+  return { name: "@" + user, found, skippedLong, note: "TikTok short vertical videos only." };
+}
+async function scanInstagram(input, onPage) {
+  const user = (input.match(/instagram\.com\/([\w.]+)/) || [])[1];
+  if (!user || ["reel", "p", "explore"].includes(user)) throw new Error("Paste the Instagram profile link like https://www.instagram.com/username and scan again.");
+  const headers = { "x-ig-app-id": "936619743392459", referer: `https://www.instagram.com/${user}/` };
+  const r = await scanFetch(`https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(user)}`, { headers });
+  const j = await r.json().catch(() => null);
+  const u = j?.data?.user;
+  if (!u?.id) throw new Error("Instagram blocked this profile scan from the server (login wall). Videos already saved stay saved. Tap Scan again later, or paste Reel links manually below.");
+  const seen = new Set(); let found = 0, skippedLong = 0, maxId = "";
+  const emit = async (edges) => {
+    const items = [];
+    for (const e of edges || []) {
+      const n = e.node || e; if (!n.shortcode) continue;
+      const dur = Number(n.video_duration || 0);
+      const dim = n.dimensions || {};
+      const isReel = n.product_type === "clips" || n.is_video;
+      if (!isReel) continue;
+      if ((dur && dur > 180) || (dim.width && dim.height && dim.width > dim.height)) { skippedLong++; continue; }
+      items.push({ url: `https://www.instagram.com/reel/${n.shortcode}/`,
+        title: String(n.edge_media_to_caption?.edges?.[0]?.node?.text || n.caption?.text || "Instagram Reel").slice(0, 300),
+        thumb: n.thumbnail_src || n.display_url || "" });
+    }
+    const fresh = items.filter((x) => !seen.has(x.url) && seen.add(x.url));
+    found += fresh.length; if (fresh.length) await onPage(fresh, found);
+  };
+  await emit(u.edge_owner_to_timeline_media?.edges);
+  let cursor = u.edge_owner_to_timeline_media?.page_info?.has_next_page
+    ? u.edge_owner_to_timeline_media.page_info.end_cursor : null;
+  for (let page = 0; cursor && page < 500; page++) {
+    const fr = await scanFetch(`https://www.instagram.com/api/v1/feed/user/${u.id}/?count=33&max_id=${encodeURIComponent(cursor)}`, { headers });
+    const fj = await fr.json().catch(() => null);
+    if (!fj?.items?.length) break;
+    await emit(fj.items.map((it) => ({ node: { shortcode: it.code, is_video: it.media_type === 2,
+      product_type: it.product_type, video_duration: it.video_duration,
+      dimensions: { width: it.original_width, height: it.original_height },
+      thumbnail_src: it.image_versions2?.candidates?.[0]?.url, caption: it.caption } })));
+    if (!fj.more_available) break;
+    cursor = fj.next_max_id;
+  }
+  return { name: "@" + user, found, skippedLong, note: "Instagram Reels / short vertical videos only. Photos and long videos were skipped." };
+}
+// Fast full scan with yt-dlp in chunks: first chunk lands in seconds,
+// then chunk after chunk until the platform has no more. No silent cap.
+function scanTargetUrl(source) {
+  const input = source.input.trim();
+  if (source.platform === "youtube") {
+    const handle = (input.match(/youtube\.com\/(@[\w.-]+)/) || [])[1];
+    const chan = (input.match(/channel\/(UC[\w-]+)/) || [])[1];
+    if (handle) return `https://www.youtube.com/${handle}/shorts`;
+    if (chan) return `https://www.youtube.com/channel/${chan}/shorts`;
+    return input;
+  }
+  if (source.platform === "tiktok") {
+    const user = (input.match(/tiktok\.com\/@([\w.]+)/) || [])[1];
+    if (user) return `https://www.tiktok.com/@${user}`;
+  }
+  if (source.platform === "instagram") {
+    const user = (input.match(/instagram\.com\/([\w.]+)/) || [])[1];
+    if (user && !["reel", "p", "explore"].includes(user)) return `https://www.instagram.com/${user}/`;
+  }
+  return input;
+}
+async function ytDlpChunk(url, start, end) {
+  const proc = Bun.spawn(["yt-dlp", "--flat-playlist", "--no-warnings",
+    "--playlist-items", `${start}:${end}`, "-J", url], { stdout: "pipe", stderr: "pipe" });
+  const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  const code = await proc.exited;
+  if (!out.trim()) throw new Error(err.split("\n").filter(Boolean).slice(-2).join(" ").slice(0, 350) || `Scanner stopped (code ${code}).`);
+  const data = JSON.parse(out);
+  return { entries: data.entries || [], title: data.title || data.channel || "" };
+}
+function ytEntryItem(source,e){
+  if(!e)return null;
+  const id=String(e.id||"");
+  let url=String(e.url||e.webpage_url||"");
+  if(url&&!/^https?:\/\//.test(url)){
+    if(source.platform==="youtube"&&id)url=`https://www.youtube.com/shorts/${id}`;
+    else url="";
+  }
+  if(!url&&id){
+    if(source.platform==="youtube")url=`https://www.youtube.com/shorts/${id}`;
+    else if(source.platform==="tiktok"){const u=(source.input.match(/tiktok\.com\/@([\w.]+)/)||[])[1];if(u)url=`https://www.tiktok.com/@${u}/video/${id}`;}
+    else if(source.platform==="instagram")url=`https://www.instagram.com/reel/${id}/`;
+  }
+  if(!url)return null;
+  const dur=Number(e.duration||0),w=Number(e.width||0),h=Number(e.height||0);
+  if((dur&&dur>180)||(w&&h&&w>h))return {url,skip:true};
+  let thumb="";
+  if(Array.isArray(e.thumbnails)&&e.thumbnails.length)thumb=e.thumbnails[e.thumbnails.length-1].url||"";
+  if(!thumb&&source.platform==="youtube"&&id)thumb=`https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  return {url,title:String(e.title||"Short video").slice(0,300),thumb};
+}
+async function scanWithYtDlp(source,onPage){
+  const url=scanTargetUrl(source);const seen=new Set();let found=0,skipped=0;
+  const take=async(entries)=>{const items=[];for(const e of entries||[]){const it=ytEntryItem(source,e);if(!it||seen.has(it.url))continue;seen.add(it.url);if(it.skip){skipped++;continue;}items.push(it);}
+    if(items.length){found+=items.length;await onPage(items,found,skipped);}return items.length;};
+  // Fast first batch so videos appear in seconds, then one full fetch for the true total.
+  let first;try{first=await ytDlpChunk(url,1,200);}catch(e){throw new Error(plainScanBlock(source,e));}
+  await take(first.entries);
+  if((first.entries||[]).length<200){if(!found)throw new Error(plainScanBlock(source,new Error("no videos returned")));return {found,skipped};}
+  let full;try{full=await ytDlpChunk(url,1,20000);}catch(e){const err=new Error(plainScanBlock(source,e));err.partialFound=found;throw err;}
+  await take(full.entries);
+  return {found,skipped};
+}
+function plainScanBlock(source,e){
+  const p=source.platform;
+  if(p==='instagram')return 'Instagram is blocking the scan from the server (login wall). Videos already found are saved. Try again later, or add Reel links manually below.';
+  if(p==='tiktok')return 'TikTok is blocking the scan from the server right now. Videos already found are saved. Try Scan again in a few minutes.';
+  return 'YouTube is blocking or slowing the scan from the server right now. Videos already found are saved. Try Scan again in a few minutes.';
+}
+const scanningNow = new Set();
+async function scanSource(source) {
+  if (scanningNow.has(source.id)) return;
+  scanningNow.add(source.id);
+  const upd = (status, found, added, skipped, error) => db.query(
+    "UPDATE sources SET scan_status=?, scan_found=?, scan_added=?, scan_skipped_long=?, scan_error=?, scan_at=?, updated_at=? WHERE id=?")
+    .run(status, found, added, skipped, error || null, now(), now(), source.id);
+  let added = 0, foundSoFar = 0, skippedSoFar = 0;
+  upd("scanning", 0, 0, 0, null);
+  try {
+    const onPage = async (items, found, skipped) => { skippedSoFar = skipped || 0;
+      foundSoFar = found;
+      for (const it of items) {
+        const r = db.query("INSERT OR IGNORE INTO queue_items(source_id,video_url,title,caption,thumbnail_url,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
+          .run(source.id, it.url.slice(0, 800), it.title.slice(0, 300), it.title.slice(0, 300), String(it.thumb || "").slice(0, 800), now(), now());
+        if (r.changes) added++;
+        else db.query("UPDATE queue_items SET title=CASE WHEN title='' THEN ? ELSE title END, thumbnail_url=CASE WHEN thumbnail_url IS NULL OR thumbnail_url='' THEN ? ELSE thumbnail_url END WHERE source_id=? AND video_url=?")
+          .run(it.title.slice(0, 300), String(it.thumb || "").slice(0, 800), source.id, it.url.slice(0, 800));
+      }
+      upd("scanning", found, added, skippedSoFar, null);
+    };
+    const fn = ["youtube","tiktok","instagram"].includes(source.platform)
+      ? (input, onPage) => scanWithYtDlp(source, onPage) : null;
+    if (!fn) throw new Error("This source link is not YouTube, TikTok or Instagram. Paste a channel/profile link from one of those, or paste video links manually below.");
+    const res = await fn(source.input, onPage);
+    const fresh = db.query("SELECT * FROM sources WHERE id=?").get(source.id);
+    if (fresh) reslot(fresh);
+    upd("done", res.found, added, res.skipped || res.skippedLong || skippedSoFar, null);
+    if (res.name) db.query("UPDATE sources SET account_name=? WHERE id=? AND (account_name='' OR account_name IS NULL)").run(res.name.slice(0, 120), source.id);
+    logActivity(source.account_id, "scan", `Source scan finished: ${res.found} short videos found, ${added} new added to queue. ${res.note || ""}`);
+    return { ...res, added };
+  } catch (e) {
+    const msg = String(e.message || e).slice(0, 500);
+    upd(foundSoFar ? "partial" : "failed", foundSoFar, added, skippedSoFar, msg);
+    const fresh = db.query("SELECT * FROM sources WHERE id=?").get(source.id);
+    if (fresh && added) reslot(fresh);
+    logActivity(source.account_id, "scan_failed", `Source scan stopped: ${msg} (${foundSoFar} found, ${added} new saved)`);
+    return { found: foundSoFar, added, error: msg };
+  } finally { scanningNow.delete(source.id); }
+}
+
 async function downloadVideo(url) {
   const host = (() => { try { return new URL(url).hostname; } catch { return ""; } })();
   if (/(^|\.)tiktok\.com$/.test(host)) {
@@ -350,7 +631,20 @@ async function downloadVideo(url) {
     if (!file.ok) throw new Error(`Video file download failed (HTTP ${file.status}).`);
     return { bytes: await file.arrayBuffer(), title: "", durationSec: null };
   }
-  throw new Error("This standalone version downloads TikTok video links and direct .mp4 links. YouTube/Instagram profile scanning is not in this package yet — paste TikTok video links, or ask your developer to add that module. Nothing was posted.");
+  // YouTube Shorts / Instagram Reels / other public video links: yt-dlp.
+  const dir = join(DATA_DIR, "downloads"); mkdirSync(dir, { recursive: true });
+  const out = join(dir, `dl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`);
+  try {
+    const proc = Bun.spawn(["yt-dlp", "--no-playlist", "--max-filesize", "300M",
+      "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b",
+      "--merge-output-format", "mp4", "-o", out, url], { stdout: "pipe", stderr: "pipe" });
+    const errText = await new Response(proc.stderr).text();
+    const code2 = await proc.exited;
+    if (code2 !== 0) throw new Error("Video download failed: " + errText.split("\n").filter(Boolean).slice(-2).join(" ").slice(0, 300));
+    const bytes = await Bun.file(out).arrayBuffer();
+    if (!bytes.byteLength) throw new Error("Video download returned an empty file. Retry later.");
+    return { bytes, title: "", durationSec: null };
+  } finally { try { unlinkSync(out); } catch {} }
 }
 async function uploadToFacebook(page, item, source, scheduledAt) {
   const token = decryptToken(page.token_enc);
@@ -552,162 +846,15 @@ function tiktokAccountView(r) {
     counts: Object.fromEntries(db.query("SELECT status, COUNT(*) n FROM tiktok_queue WHERE tiktok_account_id=? GROUP BY status").all(r.id).map((x) => [x.status, x.n])),
     nextAt: db.query("SELECT MIN(scheduled_at) t FROM tiktok_queue WHERE tiktok_account_id=? AND status='waiting' AND scheduled_at IS NOT NULL").get(r.id)?.t ?? null };
 }
-function reslotTikTok(acct) {
-  const times = JSON.parse(acct.times || '["19:00"]').slice(0, Math.max(1, acct.videos_per_day));
-  const items = db.query("SELECT * FROM tiktok_queue WHERE tiktok_account_id=? AND selected=1 AND status IN ('waiting','failed') ORDER BY id").all(acct.id);
-  const start = acct.start_date || new Date().toISOString().slice(0, 10);
-  const [y, m, d] = start.split("-").map(Number);
-  const taken = new Set(db.query("SELECT scheduled_at FROM tiktok_queue WHERE tiktok_account_id=? AND status IN ('posted','processing') AND scheduled_at IS NOT NULL").all(acct.id).map((r) => r.scheduled_at));
-  let slot = 0;
-  for (const item of items) {
-    let at;
-    do {
-      const day = Math.floor(slot / times.length);
-      const [hh, mm] = times[slot % times.length].split(":").map(Number);
-      at = Date.UTC(y, m - 1, d + day, hh || 19, mm || 0) - acct.tz_offset_minutes * 60000;
-      slot++;
-    } while (taken.has(at) && slot < 10000);
-    db.query("UPDATE tiktok_queue SET scheduled_at=?, updated_at=? WHERE id=?").run(at, now(), item.id);
-    taken.add(at);
-  }
-  db.query("UPDATE tiktok_queue SET scheduled_at=NULL WHERE tiktok_account_id=? AND selected=0 AND status='waiting'").run(acct.id);
-}
-async function checkTikTokStatus(item) {
-  let acct = db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(item.tiktok_account_id);
-  if (!acct || !item.publish_id) return { skipped: true };
-  try {
-    const { data } = await tiktokAuthed(acct, (token) => tiktokJson(`${TT_API}/v2/post/publish/status/fetch/`, {
-      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=UTF-8" },
-      body: JSON.stringify({ publish_id: item.publish_id }),
-    }));
-    const st = data.data?.status;
-    if (st === "PUBLISH_COMPLETE") {
-      const postId = (data.data.publicaly_available_post_id || data.data.publicly_available_post_id || [])[0] || null;
-      db.query("UPDATE tiktok_queue SET status='posted', post_id=?, error=NULL, updated_at=? WHERE id=?").run(postId ? String(postId) : null, now(), item.id);
-      logActivity(item.account_id, "tiktok_posted", `${acct.display_name}: video posted on TikTok.`);
-      return { ok: true, status: "posted" };
-    }
-    if (st === "FAILED") {
-      const reason = ttCleanError(`TikTok processing failed: ${data.data.fail_reason || "unknown reason"}.`);
-      db.query("UPDATE tiktok_queue SET status='failed', error=?, updated_at=? WHERE id=?").run(reason, now(), item.id);
-      logActivity(item.account_id, "tiktok_failed", `${acct.display_name}: ${reason}`);
-      return { ok: false, status: "failed", error: reason };
-    }
-    db.query("UPDATE tiktok_queue SET status='processing', error=NULL, updated_at=? WHERE id=?").run(now(), item.id);
-    return { ok: true, status: "processing" };
-  } catch (e) {
-    const message = ttCleanError(e.message);
-    if (e.httpStatus === 429 || e.httpStatus >= 500 || e.code === "rate_limit_exceeded") {
-      db.query("UPDATE tiktok_queue SET status='processing', error=?, next_attempt_at=?, updated_at=? WHERE id=?")
-        .run(message, now() + Math.max(60, e.retryAfter || 300) * 1000, now(), item.id);
-      return { ok: false, status: "processing", error: message };
-    }
-    db.query("UPDATE tiktok_queue SET status='failed', error=?, updated_at=? WHERE id=?").run(message, now(), item.id);
-    return { ok: false, status: "failed", error: message };
-  }
-}
-async function processTikTokItem(itemId) {
-  const item = db.query("SELECT * FROM tiktok_queue WHERE id=?").get(itemId);
-  if (!item || item.status === "posted") return { skipped: true };
-  if (item.publish_id) return checkTikTokStatus(item);
-  let acct = db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(item.tiktok_account_id);
-  if (!acct) throw new Error("This TikTok account no longer exists.");
-  const owner = db.query("SELECT * FROM accounts WHERE id=?").get(acct.account_id);
-  if (!owner || owner.status === "blocked" || licenseFor(owner).status !== "active") return { skipped: true, reason: "license" };
-  if (!acct.privacy_level) return { ok: false, error: "Choose the TikTok privacy level first. TikTok does not allow a default." };
-  if (!acct.music_consent_at) return { ok: false, error: "Tick the TikTok Music Usage Confirmation first, then tap Start uploading." };
-  db.query("UPDATE tiktok_queue SET status='working', attempts=attempts+1, updated_at=? WHERE id=?").run(now(), item.id);
-  try {
-    // Creator info first, every post (TikTok requirement).
-    const fetched = await fetchTikTokCreator(acct); acct = fetched.row;
-    const creator = fetched.creator;
-    if (!creator.privacy_level_options.includes(acct.privacy_level))
-      throw new Error(`TikTok does not allow the chosen privacy level for this account now. Allowed: ${creator.privacy_level_options.join(", ") || "none returned"}. Choose again on the TikTok card.`);
-    const { bytes, title, durationSec } = await downloadVideo(item.video_url);
-    const duration = durationSec || mp4DurationSec(bytes);
-    if (duration && creator.max_video_post_duration_sec && duration > creator.max_video_post_duration_sec)
-      throw new Error(`This video is ${Math.round(duration)} seconds, but this TikTok account can post at most ${creator.max_video_post_duration_sec} seconds. Nothing was posted.`);
-    if (bytes.byteLength > 4 * 1024 * 1024 * 1024) throw new Error("This video is over TikTok's 4 GB limit. Nothing was posted.");
-    const caption = (item.caption || acct.caption || title || "").slice(0, 2200);
-    const size = bytes.byteLength;
-    const chunkSize = size < 5 * 1024 * 1024 ? size : 10 * 1024 * 1024;
-    const chunkCount = Math.max(1, Math.floor(size / chunkSize));
-    const postInfo = {
-      title: caption, privacy_level: acct.privacy_level,
-      disable_comment: !(acct.allow_comment && !creator.comment_disabled),
-      disable_duet: !(acct.allow_duet && !creator.duet_disabled),
-      disable_stitch: !(acct.allow_stitch && !creator.stitch_disabled),
-      brand_content_toggle: !!acct.brand_content, brand_organic_toggle: !!acct.brand_organic,
-      is_aigc: !!acct.ai_generated,
-    };
-    const { data: init } = await tiktokAuthed(acct, (token) => tiktokJson(`${TT_API}/v2/post/publish/video/init/`, {
-      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=UTF-8" },
-      body: JSON.stringify({ post_info: postInfo, source_info: { source: "FILE_UPLOAD", video_size: size, chunk_size: chunkSize, total_chunk_count: chunkCount } }),
-    }));
-    const publishId = init.data?.publish_id, uploadUrl = init.data?.upload_url;
-    if (!publishId || !uploadUrl) throw new Error("TikTok accepted the start but returned no upload link. Check the TikTok account before retrying, so you do not post twice.");
-    db.query("UPDATE tiktok_queue SET publish_id=?, status='processing', updated_at=? WHERE id=?").run(String(publishId), now(), item.id);
-    const buf = Buffer.from(bytes);
-    for (let i = 0; i < chunkCount; i++) {
-      const start = i * chunkSize;
-      const end = i === chunkCount - 1 ? size : start + chunkSize;
-      const chunk = buf.subarray(start, end);
-      const res = await fetch(uploadUrl, { method: "PUT", signal: AbortSignal.timeout(300000),
-        headers: { "content-type": "video/mp4", "content-length": String(chunk.length), "content-range": `bytes ${start}-${end - 1}/${size}` },
-        body: chunk });
-      if (![200, 201, 206].includes(res.status)) {
-        const e = new Error(`TikTok file upload failed (HTTP ${res.status}). The post was started, so check TikTok before retrying.`);
-        e.httpStatus = res.status; throw e;
-      }
-    }
-    const fresh = db.query("SELECT * FROM tiktok_queue WHERE id=?").get(item.id);
-    for (let i = 0; i < 6; i++) {
-      const r = await checkTikTokStatus(fresh);
-      if (r.status !== "processing") return r;
-      await new Promise((resolve) => setTimeout(resolve, Number(process.env.TIKTOK_POLL_MS || 5000)));
-    }
-    return { ok: true, status: "processing", message: "TikTok is processing the video. RozPage will keep checking — it will not post it twice." };
-  } catch (e) {
-    let message = ttCleanError(e.message);
-    if (e.code === "unaudited_client_can_only_post_to_private_accounts")
-      message = "TikTok has not audited this app yet, so it can post only to private TikTok accounts, and posts stay private (Only me). Make this TikTok account private for testing, or finish the TikTok audit for public posting. Nothing was posted.";
-    else if (e.code === "reached_active_user_cap")
-      message = "TikTok daily user limit reached for this app (before audit: at most 5 users in 24 hours). Try again tomorrow. Nothing was posted.";
-    else if (e.code === "spam_risk_too_many_posts")
-      message = "This TikTok account reached TikTok's daily API posting limit. Try again later. Nothing was posted.";
-    const fresh = db.query("SELECT * FROM tiktok_queue WHERE id=?").get(item.id);
-    const retryable = !fresh.publish_id && (e.httpStatus === 429 || e.httpStatus >= 500 || e.code === "rate_limit_exceeded" || /fetch failed|network|timeout/i.test(message));
-    if (retryable && fresh.attempts < 5) {
-      const waitMin = Math.max(5, Math.min(120, (e.retryAfter || 300) / 60)) * Math.pow(2, fresh.attempts - 1);
-      db.query("UPDATE tiktok_queue SET status='waiting', error=?, next_attempt_at=?, updated_at=? WHERE id=?")
-        .run(`${message} RozPage will retry automatically.`, now() + waitMin * 60000, now(), item.id);
-      return { ok: false, status: "waiting", error: message };
-    }
-    db.query("UPDATE tiktok_queue SET status='failed', error=?, updated_at=? WHERE id=?").run(message, now(), item.id);
-    if (["unaudited_client_can_only_post_to_private_accounts", "spam_risk_user_banned_from_posting", "scope_not_authorized"].includes(e.code)) {
-      db.query("UPDATE tiktok_accounts SET plan_status='paused', status='problem', last_error=?, updated_at=? WHERE id=?").run(message, now(), acct.id);
-    }
-    logActivity(item.account_id, "tiktok_failed", `${acct.display_name}: ${message}`);
-    return { ok: false, status: "failed", error: message };
-  }
-}
-
 // 24/7 worker: every 5 minutes, recover stuck items, publish due videos
 // (daily mode), and keep about 25 days scheduled ahead (facebook mode).
+// Facebook Pages only.
 let workerRunning = false;
 async function workerTick() {
   if (workerRunning) return;
   workerRunning = true;
   try {
     db.query("UPDATE queue_items SET status='waiting' WHERE status='working' AND updated_at < ?").run(now() - 15 * 60000);
-    db.query("UPDATE tiktok_queue SET status=CASE WHEN publish_id IS NOT NULL THEN 'processing' ELSE 'waiting' END WHERE status='working' AND updated_at < ?").run(now() - 15 * 60000);
-    const ttChecking = db.query(`SELECT id FROM tiktok_queue WHERE status='processing' AND publish_id IS NOT NULL
-      AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY id LIMIT 5`).all(now());
-    for (const r of ttChecking) await checkTikTokStatus(db.query("SELECT * FROM tiktok_queue WHERE id=?").get(r.id));
-    const ttDue = db.query(`SELECT q.id FROM tiktok_queue q JOIN tiktok_accounts a ON a.id=q.tiktok_account_id
-      WHERE q.status='waiting' AND q.selected=1 AND a.plan_status='running' AND q.scheduled_at IS NOT NULL AND q.scheduled_at<=?
-      AND (q.next_attempt_at IS NULL OR q.next_attempt_at<=?) ORDER BY q.scheduled_at LIMIT 3`).all(now(), now());
-    for (const r of ttDue) await processTikTokItem(r.id);
     const due = db.query(`SELECT q.id FROM queue_items q JOIN sources s ON s.id=q.source_id
       WHERE q.status='waiting' AND q.selected=1 AND s.status='running' AND q.scheduled_at IS NOT NULL AND q.scheduled_at <= ?
       ORDER BY q.scheduled_at LIMIT 8`).all(now());
@@ -935,7 +1082,7 @@ function creatorView(c){return{...c,ready:["own","permission"].includes(c.permis
  permissionEn:`Assalam o Alaikum! I love your videos. Can I repost your short videos on my Facebook Page with full credit to you? I will add your name and link in every post. Please reply yes if allowed. Thank you!`,
  permissionEs:`¡Hola! Me encantan tus videos. ¿Puedo volver a publicar tus videos cortos en mi página de Facebook con todo el crédito para ti? Pondré tu nombre y enlace en cada publicación. Por favor responde sí si está permitido. ¡Gracias!`};}
 async function moduleApi(req,path,body,account,ownerOnly){
- const isMod=path.startsWith("/api/research/")||path.startsWith("/api/video/")||path==="/api/overview"||path==="/api/admin/ai"||path==="/api/export.csv";
+ const isMod=path==="/api/overview"||path==="/api/export.csv";
  if(!isMod)return null;
  if(path==="/api/admin/ai"){
   if(!ownerOnly())return fail("Only the owner can open Admin.",403);
@@ -954,18 +1101,15 @@ async function moduleApi(req,path,body,account,ownerOnly){
   const counts={
    facebookIds:db.query("SELECT COUNT(*) n FROM fb_identities WHERE account_id=?").get(account.id).n,
    pages:db.query("SELECT COUNT(*) n FROM pages WHERE account_id=?").get(account.id).n,
-   tiktok:db.query("SELECT COUNT(*) n FROM tiktok_accounts WHERE account_id=?").get(account.id).n,
-   creators:db.query("SELECT COUNT(*) n FROM research_creators WHERE account_id=?").get(account.id).n,
-   suggested:db.query("SELECT COUNT(*) n FROM research_creators WHERE account_id=? AND fb_status='not_found'").get(account.id).n,
-   videos:db.query("SELECT COUNT(*) n FROM video_jobs WHERE account_id=? AND status='ready'").get(account.id).n,
-   problems:db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='failed'").get(account.id).n
-     +db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE account_id=? AND status='failed'").get(account.id).n
-     +db.query("SELECT COUNT(*) n FROM video_jobs WHERE account_id=? AND status='failed'").get(account.id).n,
-   posted:db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status IN('posted','scheduled')").get(account.id).n
-     +db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE account_id=? AND status='posted'").get(account.id).n};
+   running:db.query("SELECT COUNT(*) n FROM sources WHERE account_id=? AND status='running'").get(account.id).n,
+   paused:db.query("SELECT COUNT(*) n FROM sources WHERE account_id=? AND status='paused'").get(account.id).n,
+   scheduled:db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='scheduled'").get(account.id).n,
+   failed:db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='failed'").get(account.id).n,
+   problems:db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='failed'").get(account.id).n,
+   posted:db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='posted'").get(account.id).n};
   const best=db.query(`SELECT p.label name,COUNT(q.id) posted FROM pages p LEFT JOIN sources s ON s.page_row_id=p.id LEFT JOIN queue_items q ON q.source_id=s.id AND q.status IN('posted','scheduled') WHERE p.account_id=? GROUP BY p.id ORDER BY posted DESC LIMIT 5`).all(account.id);
   const calendar=db.query(`SELECT q.scheduled_at at,p.label name,q.status FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id WHERE s.account_id=? AND q.scheduled_at>? ORDER BY q.scheduled_at LIMIT 30`).all(account.id,now()-86400000);
-  return json({counts,best,calendar,ai:aiConfig(),limits:planLimits(account),
+  return json({counts,best,calendar,
    activity:db.query("SELECT * FROM activity_log WHERE account_id=? ORDER BY id DESC LIMIT 20").all(account.id)});
  }
  if(path==="/api/export.csv"){
@@ -1092,6 +1236,8 @@ async function api(req, path) {
   const account = auth?.account;
   const ownerOnly = () => account && account.role === "owner";
 
+  if (path.startsWith("/api/tiktok/") || path === "/api/admin/tiktok" || path.startsWith("/api/research/") || path.startsWith("/api/video/") || path === "/api/admin/ai")
+    return fail("This part was removed from RozPage. RozPage is only for Facebook Pages management and Facebook video uploading now.", 410);
   if (path === "/api/public") return json({ brand: brand(), plans: plans(), terms: getSetting("terms", ""), privacy: getSetting("privacy", ""), ownerExists: !!db.query("SELECT id FROM accounts WHERE role='owner'").get() });
   if (path === "/api/health") return json({ ok: true, app: brand().name, time: new Date().toISOString() });
 
@@ -1147,8 +1293,6 @@ async function api(req, path) {
     return json({ ok: true, message: "Password changed. Now log in with your new password." });
   }
 
-  if (!account && path === "/api/tiktok/connect/callback")
-    return new Response(null, { status: 302, headers: { location: "/?tt=error&msg=" + encodeURIComponent("Please log in to RozPage first, then tap Connect TikTok again.") } });
   if (!account && path === "/api/facebook/connect/callback")
     return new Response(null, { status: 302, headers: { location: "/?fb=error&msg=" + encodeURIComponent("Please log in to RozPage first, then tap Connect Facebook ID again.") } });
   if (!account) return fail("Please log in first.", 401);
@@ -1570,7 +1714,6 @@ async function api(req, path) {
     };
     return json({ pages: pagesRows, sources: sourcesRows, fbCounts,
       facebookIdentities: db.query("SELECT * FROM fb_identities WHERE account_id=? ORDER BY name").all(account.id).map(fbIdentityView),
-      tiktokAccounts: db.query("SELECT * FROM tiktok_accounts WHERE account_id=? ORDER BY id").all(account.id).map(tiktokAccountView),
       license: licenseFor(account),
       activity: db.query("SELECT * FROM activity_log WHERE account_id=? ORDER BY id DESC LIMIT 50").all(account.id) });
   }
@@ -1689,18 +1832,53 @@ async function api(req, path) {
       source = db.query("SELECT * FROM sources WHERE id=?").get(Number(info.lastInsertRowid));
     }
     reslot(source);
+    if (["youtube","tiktok","instagram"].includes(platform)) scanSource(source).catch(() => {});
     return json({ source, warning: tooClose ? "Safe Mode warning: two posting times are less than 2 hours apart on one Page. Space them out to stay safe with Facebook." : null,
-      note: platform === "tiktok" ? "Now paste this source's TikTok video links below (one per line). Automatic profile scanning is not in this standalone package yet." : "This package downloads TikTok video links and direct .mp4 links. YouTube/Instagram scanning needs the next module from your developer." });
+      note: "Scanning all short videos from this source now. Open Videos & queue to watch them come in. Long videos are skipped." });
   }
   if (path === "/api/sources/status" && req.method === "POST") {
     const s = ownSource(account, body.id); if (!s) return fail("Source not found.", 404);
     db.query("UPDATE sources SET status=?, problem_message=NULL, updated_at=? WHERE id=?").run(body.status === "paused" ? "paused" : "running", now(), s.id);
     return json({ ok: true });
   }
+  if (path === "/api/sources/scan" && req.method === "POST") {
+    const s = ownSource(account, body.id); if (!s) return fail("Source not found.", 404);
+    if (scanningNow.has(s.id)) return json({ ok: true, message: "Scanning is already running. Videos appear below as they are found." });
+    const cached = db.query("SELECT COUNT(*) n FROM queue_items WHERE source_id=?").get(s.id).n;
+    if (cached && s.scan_status === "done" && s.scan_at && now() - s.scan_at < 6 * 3600000) {
+      scanSource(s).catch(() => {});
+      return json({ ok: true, cached, message: `${cached} short videos already here — showing them now. Checking for new videos in the background.` });
+    }
+    scanSource(s).catch(() => {});
+    return json({ ok: true, message: "Scanning all short videos from this source… Videos appear below as they are found. Long videos are skipped." });
+  }
+  if (path === "/api/sources/scan") {
+    const url = new URL(req.url);
+    const s = ownSource(account, url.searchParams.get("id")); if (!s) return fail("Source not found.", 404);
+    return json({ status: s.scan_status, found: s.scan_found, added: s.scan_added,
+      skippedLong: s.scan_skipped_long, error: s.scan_error, at: s.scan_at,
+      totalInQueue: db.query("SELECT COUNT(*) n FROM queue_items WHERE source_id=?").get(s.id).n });
+  }
+  if (path === "/api/queue/select-all" && req.method === "POST") {
+    const s = ownSource(account, body.sourceId); if (!s) return fail("Source not found.", 404);
+    db.query("UPDATE queue_items SET selected=?, updated_at=? WHERE source_id=? AND status NOT IN ('posted','scheduled')")
+      .run(body.selected === false ? 0 : 1, now(), s.id);
+    reslot(s);
+    return json({ ok: true, message: body.selected === false ? "All videos unticked." : "All videos ticked." });
+  }
   if (path === "/api/queue") {
     const url = new URL(req.url);
     const s = ownSource(account, url.searchParams.get("sourceId")); if (!s) return fail("Source not found.", 404);
-    return json({ items: db.query("SELECT * FROM queue_items WHERE source_id=? ORDER BY COALESCE(scheduled_at, 9999999999999), id LIMIT 500").all(s.id) });
+    const q = String(url.searchParams.get("search") || "").trim();
+    const per = Math.min(100, Math.max(10, Number(url.searchParams.get("per")) || 50));
+    const page = Math.max(1, Number(url.searchParams.get("page")) || 1);
+    const where = q ? "source_id=? AND (title LIKE ? OR video_url LIKE ?)" : "source_id=?";
+    const args = q ? [s.id, `%${q}%`, `%${q}%`] : [s.id];
+    const total = db.query(`SELECT COUNT(*) n FROM queue_items WHERE ${where}`).get(...args).n;
+    const items = db.query(`SELECT * FROM queue_items WHERE ${where} ORDER BY COALESCE(scheduled_at, 9999999999999), id LIMIT ? OFFSET ?`)
+      .all(...args, per, (page - 1) * per);
+    return json({ items, total, page, per, pages: Math.max(1, Math.ceil(total / per)),
+      scan: { status: s.scan_status, found: s.scan_found, added: s.scan_added, skippedLong: s.scan_skipped_long, error: s.scan_error } });
   }
   if (path === "/api/queue/add" && req.method === "POST") {
     const blocked = work(); if (blocked) return blocked;
@@ -1907,6 +2085,8 @@ ${body}
 <p><a href="/terms">Terms of Service</a> · <a href="/privacy">Privacy Policy</a> · <a href="/data-deletion">Data Deletion</a></p>
 </main></body></html>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
 }
+const HOME_HTML = await Bun.file("./public/index.html").text();
+const HOME_GZIP = Bun.gzipSync(HOME_HTML);
 Bun.serve({
   port: PORT,
   hostname: "0.0.0.0",
@@ -1928,9 +2108,14 @@ Bun.serve({
     if (url.pathname === "/privacy" || url.pathname === "/privacy/") return legalPage("privacy");
     if (url.pathname === "/data-deletion" || url.pathname === "/data-deletion/") return legalPage("data-deletion");
     const clean = url.pathname === "/" ? "/index.html" : url.pathname.replace(/\.\.+/g, "");
+    if (clean === "/index.html") {
+      if ((req.headers.get("accept-encoding") || "").includes("gzip"))
+        return new Response(HOME_GZIP, { headers: { "content-type": TYPES[".html"], "content-encoding": "gzip", "cache-control": "no-cache", "vary": "Accept-Encoding" } });
+      return new Response(HOME_HTML, { headers: { "content-type": TYPES[".html"], "cache-control": "no-cache" } });
+    }
     const file = Bun.file(join("./public", clean));
-    if (await file.exists()) return new Response(file, { headers: { "content-type": TYPES[extname(clean)] || "application/octet-stream", "cache-control": clean.endsWith(".html") ? "no-cache" : "public, max-age=86400" } });
-    return new Response(Bun.file("./public/index.html"), { headers: { "content-type": TYPES[".html"], "cache-control": "no-cache" } });
+    if (await file.exists()) return new Response(file, { headers: { "content-type": TYPES[extname(clean)] || "application/octet-stream", "cache-control": "public, max-age=86400, immutable" } });
+    return new Response(HOME_HTML, { headers: { "content-type": TYPES[".html"], "cache-control": "no-cache" } });
   },
 });
 console.log(`${brand().name} is running on port ${PORT}. Data folder: ${DATA_DIR}. Worker checks every 5 minutes.`);

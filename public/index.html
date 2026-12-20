@@ -67,9 +67,6 @@ async function boot(){
   if(q.get("fb")==="choose")FLASH="Facebook ID login done. Tick your Pages below, then tap Connect selected Pages.";
   if(q.get("fb")==="error")FLASH=q.get("msg")||"Facebook connection did not finish. Tap Connect Facebook ID and try again.";
   if(q.get("fb"))history.replaceState(null,"","/");
-  if(q.get("tt")==="connected")FLASH=q.get("msg")||"TikTok account connected.";
-  if(q.get("tt")==="error")FLASH=q.get("msg")||"TikTok connection did not finish. Tap Connect TikTok and try again.";
-  if(q.get("tt"))history.replaceState(null,"","/");
   PUB=await api("/api/public");
   document.title=PUB.brand.name;
   try{ME=await api("/api/me")}catch{ME=null}
@@ -151,63 +148,10 @@ async function appView(){
     ${link?`<a class="btn green wide" target="_blank" rel="noopener" href="${link}">I need a key — WhatsApp the seller</a>`:""}</div>`);
   }
   if(MODULE==="home")return overviewView();
-  if(MODULE==="research")return researchView();
-  if(MODULE==="video")return videoView();
   if(MODULE==="history")return historyView();
   const w=await api("/api/workspace");
   const fb=await api("/api/facebook/status").catch(()=>({configured:false}));
   const pend=await api("/api/facebook/pending").catch(()=>({pages:[]}));
-  const tt=await api("/api/tiktok/status").catch(()=>({configured:false}));
-  const ttQueues={};
-  for(const a of (w.tiktokAccounts||[])) ttQueues[a.id]=(await api("/api/tiktok/queue?accountId="+a.id).catch(()=>({items:[]}))).items;
-  const privacyNames={PUBLIC_TO_EVERYONE:"Public — everyone",MUTUAL_FOLLOW_FRIENDS:"Friends — mutual followers",FOLLOWER_OF_CREATOR:"Followers only",SELF_ONLY:"Only me (private)"};
-  const ttCard=a=>{const c=a.creator||{};const opts=c.privacy_level_options||[];
-    return `<div class="item"><div class="row">${a.avatar_url?`<img class="avatar" src="${esc(a.avatar_url)}" alt="">`:""}
-    <span class="grow"><strong>${esc(a.display_name)}</strong>${a.username?` <span class="pill">@${esc(a.username)}</span>`:""}<br>
-    <span class="pill">${esc(a.plan_status==="running"?"Uploading ON":"Paused")}</span> <span class="pill">${esc(a.status)}</span>
-    <span class="pill">Waiting ${a.counts.waiting||0} · Processing ${a.counts.processing||0} · Posted ${a.counts.posted||0} · Failed ${a.counts.failed||0}</span>
-    ${a.nextAt?`<br><small>Next post ${when(a.nextAt)}</small>`:""}${a.last_error?`<p class="bad">${esc(a.last_error)}</p>`:""}</span></div>
-    <div id="tt-err-${a.id}"></div>
-    <p class="dim">Posting to <strong>${esc(c.creator_nickname||a.display_name)}</strong>. Choose every setting yourself — TikTok does not allow defaults.</p>
-    <label>Caption for these videos</label><textarea id="tt-cap-${a.id}" rows="3" maxlength="2200" placeholder="Caption + #hashtags">${esc(a.caption||"")}</textarea>
-    <label>Privacy level (choose one — no default)</label>
-    <select id="tt-privacy-${a.id}"><option value="">Choose privacy…</option>
-    ${opts.map(o=>`<option value="${o}" ${a.privacy_level===o?"selected":""}>${privacyNames[o]||o}</option>`).join("")}</select>
-    ${opts.length?"":`<p class="warn">Tap Refresh TikTok settings to load privacy choices.</p>`}
-    <label><input type="checkbox" id="tt-comment-${a.id}" ${a.allow_comment?"checked":""} ${c.comment_disabled?"disabled":""}> Allow comments${c.comment_disabled?" (off in TikTok settings)":""}</label>
-    <label><input type="checkbox" id="tt-duet-${a.id}" ${a.allow_duet?"checked":""} ${c.duet_disabled?"disabled":""}> Allow Duet${c.duet_disabled?" (off in TikTok settings)":""}</label>
-    <label><input type="checkbox" id="tt-stitch-${a.id}" ${a.allow_stitch?"checked":""} ${c.stitch_disabled?"disabled":""}> Allow Stitch${c.stitch_disabled?" (off in TikTok settings)":""}</label>
-    <label><input type="checkbox" id="tt-disclosure-${a.id}" ${a.commercial_disclosure?"checked":""}> This video promotes a brand or business (commercial content)</label>
-    <label style="font-weight:400"><input type="checkbox" id="tt-brand-organic-${a.id}" ${a.brand_organic?"checked":""}> Your brand — my own business</label>
-    <label style="font-weight:400"><input type="checkbox" id="tt-brand-content-${a.id}" ${a.brand_content?"checked":""}> Branded content — paid partnership / third-party business</label>
-    <label><input type="checkbox" id="tt-ai-${a.id}" ${a.ai_generated?"checked":""}> Label as AI-generated</label>
-    <label>Videos per day</label><select id="tt-perday-${a.id}" onchange="drawTtTimes(${a.id})">
-      ${[1,2,3].map(n=>`<option ${a.videos_per_day===n?"selected":""}>${n}</option>`).join("")}</select>
-    <div id="tt-times-${a.id}">${(a.times||["19:00"]).slice(0,a.videos_per_day).map((t,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="tt-time-${a.id}" value="${esc(t)}">`).join("")}</div>
-    <label>Start date</label><input id="tt-start-${a.id}" type="date" value="${esc(a.start_date||new Date().toISOString().slice(0,10))}">
-    <label>Video links for this account (one per line)</label>
-    <textarea id="tt-links-${a.id}" rows="5" placeholder="https://www.tiktok.com/@you/video/123… or direct .mp4 link"></textarea>
-    <label><input type="checkbox" id="tt-rights-${a.id}"> These are my own videos, or I have permission to post them.</label>
-    <button class="wide" onclick="addTtVideos(${a.id})">Add videos to this account</button>
-    <p class="note">By posting, you agree to TikTok's Music Usage Confirmation. If Branded content is ticked, you also agree to TikTok's Branded Content Policy.</p>
-    <label><input type="checkbox" id="tt-music-${a.id}" ${a.music_consent_at?"checked":""}> I agree — start uploading with these settings</label>
-    <div class="row"><button class="green grow" onclick="saveTtPlan(${a.id},'start')">Start uploading</button>
-    <button class="grow" onclick="saveTtPlan(${a.id},'save')">Save plan</button>
-    <button class="grow" onclick="saveTtPlan(${a.id},'pause')">Pause</button></div>
-    <div class="row"><button class="grow" onclick="runTtNow(${a.id})">Post next video now</button>
-    <button class="grow" onclick="refreshTt(${a.id})">Refresh TikTok settings</button>
-    <button class="danger grow" onclick="disconnectTt(${a.id})">Disconnect account</button></div>
-    <h3>Videos for ${esc(a.display_name)}</h3>
-    ${(ttQueues[a.id]||[]).map((q,i)=>`<div class="item"><strong>#${i+1}</strong> <span class="pill">${esc(q.status)}</span> <small>${when(q.scheduled_at)}</small><br>
-      <a href="${esc(q.video_url)}" target="_blank" rel="noopener">${esc(q.video_url.slice(0,90))}</a>
-      ${q.error?`<p class="bad">${esc(q.error)}</p>`:""}
-      <label><input type="checkbox" ${q.selected?"checked":""} onchange="ttQueueUpdate(${q.id},{selected:this.checked})"> Use this video</label>
-      <div class="row">${q.status==="failed"&&!q.publish_id?`<button onclick="ttQueueUpdate(${q.id},{retry:true})">Retry</button>`:""}
-      ${q.status!=="posted"?`<button class="danger" onclick="if(confirm('Remove this video from the queue?'))ttQueueUpdate(${q.id},{delete:true})">Remove</button>`:""}</div>
-      <details><summary>Caption for this video</summary><textarea id="tt-qcap-${q.id}" rows="3" maxlength="2200">${esc(q.caption)}</textarea>
-      <button onclick="ttQueueUpdate(${q.id},{caption:document.querySelector('#tt-qcap-${q.id}').value})">Save caption</button>
-      <small> Empty = use the account caption above.</small></details></div>`).join("")||`<p class="dim">No videos yet for this account.</p>`}
-    </div>`};
   const pageName=id=>(w.pages.find(p=>p.id===id)||{}).label||"Page";
   shell(moduleTabs()+`
   <div class="card"><h1>Assalam o Alaikum, ${esc(ME.account.name)}</h1>
@@ -231,7 +175,7 @@ async function appView(){
     <button class="primary wide" onclick="connectSelected()">Connect selected Pages</button>
     <button class="wide" onclick="clearPending()">Cancel</button></div>`:""}
   <h3>Connected Facebook IDs (${(w.facebookIdentities||[]).filter(i=>i.status==="connected").length})</h3>
-  ${(w.facebookIdentities||[]).map(i=>`<div class="item"><div class="row">${i.avatarUrl?`<img class="avatar" src="${esc(i.avatarUrl)}" alt="">`:""}
+  ${(w.facebookIdentities||[]).map(i=>`<div class="item"><div class="row">${i.avatarUrl?`<img loading="lazy" class="avatar" src="${esc(i.avatarUrl)}" alt="">`:""}
     <span class="grow"><strong>${esc(i.name)}</strong><br><span class="pill">${i.connectedPages} Page(s) connected</span>
     <span class="pill">${esc(i.status)}</span><br><small>Connected ${when(i.connectedAt)} · Last login ${when(i.lastConnectedAt)}</small></span></div>
     <div class="row"><button class="grow" onclick="connectFacebook()">Reconnect / Refresh Pages</button>
@@ -253,21 +197,13 @@ async function appView(){
   <button class="green grow" onclick="bulkPlan('start')">Start ticked Pages</button>
   <button class="grow" onclick="bulkPlan('pause')">Pause ticked Pages</button></div>
   <label>Bulk sources — one line per Page: Page name = source link</label>
-  <textarea id="bulk-sources" rows="5" placeholder="Motivation Page = https://www.tiktok.com/@account1&#10;Funny Page = https://www.tiktok.com/@account2"></textarea>
+  <textarea id="bulk-sources" rows="5" placeholder="Motivation Page = source link 1&#10;Funny Page = source link 2"></textarea>
   <div class="row"><button class="grow" onclick="bulkSources(false)">Check preview</button>
   <button class="primary grow" onclick="bulkSources(true)">Save good lines</button></div>
   <div id="bulk-out">${FB_BULK_PREVIEW?bulkPreviewHtml():""}</div></details>
   <div id="fb-pages">${fbPagesHtml(w)}</div>
   <p class="dim">Only post your own videos, or videos you have permission to post.</p></div>
   <div id="queue-box"></div>
-  <div class="card"><h2>TikTok accounts</h2>
-  <div id="tt-err"></div>
-  ${tt.configured?`<p class="dim">Connect each TikTok account once. Every account has its own videos, caption and times below. Before TikTok approves this app, posts stay private (Only me).</p>`
-    :`<p class="warn">Connect TikTok is installed, but it will not work until the owner TikTok app setup is saved.${ME.account.role==="owner"?" Open Admin → TikTok Setup.":""}</p>`}
-  <button class="primary wide" style="font-size:18px;padding:15px" onclick="connectTikTok()">${(w.tiktokAccounts||[]).length?"Connect another TikTok account":"Connect TikTok"}</button>
-  ${(w.tiktokAccounts||[]).map(a=>`<details class="note" style="margin-top:10px"><summary><strong>${esc(a.display_name)}</strong> — ${a.plan_status==="running"?"Uploading ON":"Paused"} · Posted ${a.counts.posted||0} · Failed ${a.counts.failed||0}</summary>${ttCard(a)}</details>`).join("")
-    ||`<p class="dim">No TikTok account connected yet.</p>`}
-  </div>
   <div class="card"><h2>History</h2>${w.activity.slice(0,10).map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join("")||`<p class="dim">Nothing yet.</p>`}</div>`);
   if(QUEUE_SOURCE)openQueue(QUEUE_SOURCE,true);
 }
@@ -293,7 +229,10 @@ function fbPageCard(w,p){
   <span class="pill">${disc?"Disconnected":src?esc(src.status):"Needs source"}</span><br>
   <span class="${p.last_test_status==="connected"?"good":p.last_test_status==="failed"?"bad":"warn"}">${esc(p.last_test_message||"Not tested yet")}</span>
   ${src?`<br><small>Waiting ${src.counts.waiting||0} · Scheduled ${src.counts.scheduled||0} · Posted ${src.counts.posted||0} · Failed ${src.counts.failed||0}${src.nextAt?` · Next ${when(src.nextAt)}`:""}</small>
-  ${src.problem_message?`<p class="bad">${esc(src.problem_message)}</p>`:""}`:""}
+  ${src.problem_message?`<p class="bad">${esc(src.problem_message)}</p>`:""}
+  ${src.scan_status==="scanning"?`<br><span class="warn">Scanning… ${src.scan_found||0} short videos found so far</span>`
+    :src.scan_status==="done"?`<br><span class="good">Scan done: ${src.scan_found||0} short videos found${src.scan_skipped_long?`, ${src.scan_skipped_long} long skipped`:""}</span>`
+    :src.scan_error?`<br><span class="bad">${esc(src.scan_error)}</span>`:""}`:""}
   <label>Own source link for this Page</label>
   <input id="src-input-${p.id}" placeholder="https://www.tiktok.com/@youraccount" value="${esc(src?src.input:"")}">
   <div class="row"><span class="grow"><label>Videos/day</label><select id="src-perday-${p.id}" onchange="drawPageTimes(${p.id})">
@@ -307,7 +246,8 @@ function fbPageCard(w,p){
   <div class="row"><button class="primary grow" onclick="savePageSource(${p.id},${src?src.id:"null"})">Save source &amp; plan</button>
   ${src?`<button class="grow" onclick="sourceStatus(${src.id},'${src.status==="paused"?"running":"paused"}')">${src.status==="paused"?"Start":"Pause"}</button>
   <button class="grow" onclick="runNow(${src.id})">Post / schedule next now</button>
-  <button class="grow" onclick="openQueue(${src.id})">Videos &amp; queue</button>`:""}
+  <button class="grow" onclick="openQueue(${src.id})">See Source Videos (${(src.counts.waiting||0)+(src.counts.scheduled||0)+(src.counts.posted||0)+(src.counts.failed||0)})</button>
+  <button class="grow" onclick="scanSourceUi(${src.id})">🔎 Scan all short videos</button>`:""}
   <button class="grow" onclick="testPage(${p.id})">Test connection</button>
   <button class="danger grow" onclick="deletePage(${p.id})">Remove Page</button></div></div>`;
 }
@@ -323,7 +263,7 @@ function fbPagesHtml(w){
     const name=ps[0].fb_user_name||"Facebook ID not recorded — reconnect that ID to refresh";
     const total=w.pages.filter(p=>(p.fb_user_id||"unknown")===k).length;
     const collapsed=FB_COLLAPSED.has(k);
-    html+=`<div class="note" style="margin:10px 0"><div class="row">${ps[0].fb_user_avatar?`<img class="avatar" src="${esc(ps[0].fb_user_avatar)}" alt="">`:""}
+    html+=`<div class="note" style="margin:10px 0"><div class="row">${ps[0].fb_user_avatar?`<img loading="lazy" class="avatar" src="${esc(ps[0].fb_user_avatar)}" alt="">`:""}
     <span class="grow"><strong>${esc(name)}</strong><br><small>${total} Page(s) from this ID</small></span>
     <button onclick="fbCollapse('${esc(k)}')">${collapsed?"Show Pages":"Hide Pages"}</button></div>
     ${collapsed?"":ps.map(p=>fbPageCard(w,p)).join("")}</div>`;
@@ -378,35 +318,6 @@ async function connectFacebook(){
   try{const d=await api("/api/facebook/connect/start",{});location.href=d.url}
   catch(e){$("#fb-err").innerHTML=errBox(e)}
 }
-async function connectTikTok(){
-  try{const d=await api("/api/tiktok/connect/start",{});location.href=d.url}
-  catch(e){$("#tt-err").innerHTML=errBox(e)}
-}
-function drawTtTimes(id){
-  const n=Number($("#tt-perday-"+id)?.value||1), d=["09:00","14:00","19:00"];
-  const old=[...document.querySelectorAll(".tt-time-"+id)].map(x=>x.value);
-  $("#tt-times-"+id).innerHTML=Array.from({length:n},(_,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="tt-time-${id}" value="${old[i]||d[i]||"19:00"}">`).join("");
-}
-async function saveTtPlan(id,action){
-  try{const d=await api("/api/tiktok/plan",{id,action,caption:$("#tt-cap-"+id).value,privacyLevel:$("#tt-privacy-"+id).value,
-    allowComment:$("#tt-comment-"+id).checked,allowDuet:$("#tt-duet-"+id).checked,allowStitch:$("#tt-stitch-"+id).checked,
-    commercialDisclosure:$("#tt-disclosure-"+id).checked,brandOrganic:$("#tt-brand-organic-"+id).checked,
-    brandContent:$("#tt-brand-content-"+id).checked,aiGenerated:$("#tt-ai-"+id).checked,
-    musicConsent:$("#tt-music-"+id).checked,videosPerDay:Number($("#tt-perday-"+id).value),
-    times:[...document.querySelectorAll(".tt-time-"+id)].map(x=>x.value),startDate:$("#tt-start-"+id).value,
-    tzOffsetMinutes:-new Date().getTimezoneOffset()});
-  FLASH=d.message;render()}catch(e){$("#tt-err-"+id).innerHTML=errBox(e)}
-}
-async function addTtVideos(id){
-  try{const d=await api("/api/tiktok/queue/add",{accountId:id,links:$("#tt-links-"+id).value,rights:$("#tt-rights-"+id).checked});
-  FLASH=d.message;render()}catch(e){$("#tt-err-"+id).innerHTML=errBox(e)}
-}
-async function ttQueueUpdate(id,body){try{await api("/api/tiktok/queue/update",{id,...body});render()}catch(e){FLASH=e.message;render()}}
-async function runTtNow(id){FLASH="Working… downloading and uploading to TikTok can take a minute.";
-  try{const d=await api("/api/tiktok/queue/run",{accountId:id});FLASH=d.message}catch(e){FLASH=e.message}render()}
-async function refreshTt(id){try{const d=await api("/api/tiktok/creator-info",{id});FLASH=d.message;render()}catch(e){$("#tt-err-"+id).innerHTML=errBox(e)}}
-async function disconnectTt(id){if(confirm("Disconnect this TikTok account from RozPage? Its queue here is removed. Videos already on TikTok stay on TikTok.")){
-  try{const d=await api("/api/tiktok/disconnect",{id});FLASH=d.message;render()}catch(e){FLASH=e.message;render()}}}
 async function connectSelected(){
   const pageIds=[...document.querySelectorAll(".fb-pick:checked")].map(x=>x.value);
   try{const d=await api("/api/facebook/pending/select",{pageIds});FLASH=d.message;render()}
@@ -417,24 +328,45 @@ async function testPage(id){const d=await api("/api/pages/test",{id});FLASH=d.me
 async function deletePage(id){if(confirm("Delete this Page, its source and queue? Videos already on Facebook stay on Facebook.")){await api("/api/pages/delete",{id});QUEUE_SOURCE=null;render()}}
 async function sourceStatus(id,status){await api("/api/sources/status",{id,status});render()}
 async function runNow(id){FLASH="Working… downloading and uploading can take a minute.";try{const d=await api("/api/queue/run",{sourceId:id});FLASH=d.message+(d.results?.length?" "+d.results.map(r=>r.ok?r.status+" ✓":("failed: "+(r.error||""))).join(" · "):"")}catch(e){FLASH=e.message}QUEUE_SOURCE=id;render()}
+let Q_PAGE=1,Q_SEARCH="";
+async function scanSourceUi(id){try{const d=await api("/api/sources/scan",{id});FLASH=d.message;openQueue(id,true);
+  const poll=setInterval(async()=>{try{const st=await api("/api/sources/scan?id="+id);
+    if(st.status!=="scanning"){clearInterval(poll);render()}else openQueue(id,true)}catch{clearInterval(poll)}},4000);
+ }catch(e){FLASH=e.message;render()}}
+async function queuePage(id,page){Q_PAGE=page;openQueue(id,true)}
+async function queueSearch(id,v){Q_SEARCH=v;Q_PAGE=1;openQueue(id,true)}
+async function queueSelectAll(id,on){await api("/api/queue/select-all",{sourceId:id,selected:on});openQueue(id,true)}
 async function openQueue(id,keep){
   QUEUE_SOURCE=id;
-  const d=await api("/api/queue?sourceId="+id);QUEUE=d.items;
+  const d=await api(`/api/queue?sourceId=${id}&page=${Q_PAGE}&per=50&search=${encodeURIComponent(Q_SEARCH)}`);QUEUE=d.items;
   const box=$("#queue-box");if(!box)return;
-  box.innerHTML=`<div class="card"><h2>Step 3 — Videos for this source</h2>
-  <p class="dim">Paste TikTok video links, one per line. Duplicates are never added twice, and a posted video is never posted again.</p>
+  const sc=d.scan||{};
+  box.innerHTML=`<div class="card"><h2>Step 3 — Source Videos (${d.total} short videos)</h2>
+  ${sc.status==="scanning"?`<p class="warn">Scanning… ${sc.found||0} short videos found so far. This list updates by itself.</p>`
+    :sc.status==="done"?`<p class="good">Scan done: ${sc.found||0} short videos found${sc.skippedLong?`, ${sc.skippedLong} long/horizontal skipped`:""}. Only short vertical videos are here.</p>`
+    :sc.error?`<p class="bad">${esc(sc.error)}</p>`:""}
+  <div class="row"><button class="primary grow" onclick="scanSourceUi(${id})">🔎 Scan all short videos again</button>
+  <button class="grow" onclick="queueSelectAll(${id},true)">Select All</button>
+  <button class="grow" onclick="queueSelectAll(${id},false)">Untick All</button></div>
+  <input placeholder="Search these videos…" value="${esc(Q_SEARCH)}" onchange="queueSearch(${id},this.value)">
+  <p class="dim">Showing ${QUEUE.length} of ${d.total} videos (page ${d.page} of ${d.pages}). Videos download automatically when their posting/scheduling time comes.</p>
   <div id="q-err"></div>
-  <textarea id="q-links" rows="6" placeholder="https://www.tiktok.com/@you/video/123…&#10;https://www.tiktok.com/@you/video/124…"></textarea>
+  <details><summary>Add video links manually</summary>
+  <textarea id="q-links" rows="4" placeholder="Paste video links, one per line"></textarea>
   <label><input type="checkbox" id="q-rights"> These are my own videos, or I have permission to post them.</label>
-  <button class="primary wide" onclick="addVideos(${id})">Add videos to queue</button>
-  ${QUEUE.map((q,i)=>`<div class="item"><strong>#${i+1}</strong> <span class="pill">${esc(q.status)}</span> <small>${when(q.scheduled_at)}</small><br>
-    <a href="${esc(q.video_url)}" target="_blank" rel="noopener">${esc(q.video_url.slice(0,90))}</a>
+  <button class="wide" onclick="addVideos(${id})">Add videos to queue</button></details>
+  ${QUEUE.map((q,i)=>`<div class="item"><div class="row">${q.thumbnail_url?`<img loading="lazy" decoding="async" src="${esc(q.thumbnail_url)}" alt="" style="width:64px;height:96px;object-fit:cover;border-radius:8px">`:""}
+    <span class="grow"><strong>#${(d.page-1)*d.per+i+1} ${esc(q.title||"Video")}</strong><br>
+    <span class="pill">${esc(q.status)}</span> <small>${when(q.scheduled_at)}</small><br>
+    <a href="${esc(q.video_url)}" target="_blank" rel="noopener">${esc(q.video_url.slice(0,80))}</a>
     ${q.fb_link?`<br><a href="${esc(q.fb_link)}" target="_blank" rel="noopener">Open on Facebook</a>`:""}
-    ${q.error?`<p class="bad">${esc(q.error)}</p>`:""}
+    ${q.error?`<p class="bad">${esc(q.error)}</p>`:""}</span></div>
     <label><input type="checkbox" ${q.selected?"checked":""} onchange="toggleVideo(${q.id},this.checked)"> Use this video</label>
     ${q.status==="failed"?`<button onclick="retryVideo(${q.id})">Retry</button>`:""}
     <details><summary>Caption</summary><textarea id="cap-${q.id}" rows="4">${esc(q.caption)}</textarea>
-    <button onclick="saveCaption(${q.id})">Save my caption</button><small> Empty = the app builds title + hashtags from the video's own caption.</small></details></div>`).join("")||`<p class="dim">Queue is empty.</p>`}</div>`;
+    <button onclick="saveCaption(${q.id})">Save my caption</button><small> Empty = the app builds title + hashtags from the video's own title.</small></details></div>`).join("")||`<p class="dim">No videos yet. Tap Scan all short videos.</p>`}
+  <div class="row"><button class="grow" ${d.page<=1?"disabled":""} onclick="queuePage(${id},${d.page-1})">← Previous 50</button>
+  <button class="grow" ${d.page>=d.pages?"disabled":""} onclick="queuePage(${id},${d.page+1})">Next 50 →</button></div></div>`;
   if(!keep)box.scrollIntoView({behavior:"smooth"});
 }
 async function addVideos(id){try{const d=await api("/api/queue/add",{sourceId:id,links:$("#q-links").value,rights:$("#q-rights").checked});FLASH=d.message;render()}catch(e){$("#q-err").innerHTML=errBox(e)}}
@@ -445,7 +377,7 @@ async function saveCaption(id){await api("/api/queue/update",{id,caption:$("#cap
 let ADMIN_TAB="dashboard";
 async function adminView(){
   if(!ME||ME.account.role!=="owner")return go("app");
-  const tabs=[["dashboard","Dashboard"],["customers","Customers"],["keys","License Keys"],["facebook","Facebook Setup"],["tiktok","TikTok Setup"],["ai","AI Setup"],["settings","Brand & Prices"]];
+  const tabs=[["dashboard","Dashboard"],["customers","Customers"],["keys","License Keys"],["facebook","Facebook Setup"],["settings","Brand & Prices"]];
   let body="";
   if(ADMIN_TAB==="dashboard"){const d=await api("/api/admin/dashboard");
     body=`<div class="card"><h2>Your business</h2><div class="plans">
@@ -502,41 +434,6 @@ async function adminView(){
     <button class="primary wide" onclick="saveFacebookApp()">Save Meta app</button>
     ${f.source==="env"?`<p class="dim">Note: this server also has Facebook app settings in its environment variables, and those are used first.</p>`:""}
     <p class="dim">After saving, go to My App and tap the big Connect Facebook ID button. Log in with one Facebook ID, select your Pages, tap Allow, then tick your Pages in RozPage.</p></div>`}
-  if(ADMIN_TAB==="tiktok"){const f=await api("/api/admin/tiktok");
-    body=`<div class="card"><h2>TikTok Setup (Owner only)</h2>
-    <p>This one TikTok developer app powers the <strong>Connect TikTok</strong> button for you and your customers. Customers never see the Client Secret.</p>
-    <p class="${f.configured&&!f.keyProblem?"good":"warn"}">${f.configured?(f.keyProblem?"TikTok app is saved, but the saved Client Key looks wrong: "+esc(f.keyProblem):"TikTok app saved. Connect TikTok is ready for login."):"TikTok app not saved yet. Connect TikTok will say setup is needed."}</p>
-    ${f.clientKeyMask?`<p class="note"><strong>Saved Client Key check: ${esc(f.clientKeyMask.display)}</strong><br>Compare only the first 2 and last 2 letters and the number of characters with the Client key in TikTok Credentials. Do not send a screenshot of Credentials. If they do not match, paste the correct key below and save again.</p>`:""}
-    <h3>If TikTok says \u201ccorrect client_key\u201d, check these 4 things</h3>
-    <ol><li>Use the <strong>Production</strong> app credentials, <strong>not Sandbox</strong>. Sandbox keys will not log in real accounts.</li>
-    <li>The saved key check above must match TikTok Credentials: same first 2 letters, same last 2 letters, same length.</li>
-    <li>Login Kit (Web) Redirect URI in TikTok must be exactly the Step 1 link below, nothing extra.</li>
-    <li>In TikTok for Developers, tap <strong>Save</strong> after every change. Submit for review is separate: login can be tested before approval, but public posting needs TikTok review + Direct Post audit.</li></ol>
-    <p class="warn">Before TikTok audits this app, posts are private (Only me), posting accounts must be private, and at most 5 users can post in 24 hours. Public automatic posting needs TikTok app review + Direct Post audit.</p>
-    <div id="a-msg"></div>
-    <h3>Do this in TikTok for Developers</h3>
-    <ol><li>Create an app for RozPage.</li>
-    <li>Add <strong>Login Kit</strong> and <strong>Content Posting API</strong>. Turn on <strong>Direct Post</strong>.</li>
-    <li>Request scopes <strong>user.info.basic</strong> and <strong>video.publish</strong>.</li>
-    <li>In Login Kit, paste the Redirect URI below exactly.</li>
-    <li>Copy the Client Key and Client Secret from Credentials, then save them here. Never send the secret in chat.</li></ol>
-    <label>Step 1 — Copy this Redirect URI into Login Kit</label>
-    <input id="tt-redirect" readonly value="${esc(f.redirectUri)}">
-    <button class="wide" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.querySelector('#tt-redirect').value);this.textContent='Copied ✓'">Copy Redirect URI</button>
-    <label>Step 2 — TikTok Client Key</label><input id="tt-clientkey" autocomplete="off" value="" placeholder="${f.clientKeyMask?"Saved ("+esc(f.clientKeyMask.display)+") — leave empty to keep it, or paste a new key":"Paste the short Client Key code only"}">
-    <p class="dim">One short code, no spaces. Extra spaces, line breaks or quotes around it are cleaned automatically when you save.</p>
-    <label>Step 3 — TikTok Client Secret</label><input id="tt-secret" type="password" autocomplete="off" placeholder="${f.secretSaved?"Saved — leave empty to keep it, or paste a new secret":"Paste the Client Secret — encrypted, never shown again"}">
-    <button class="primary wide" onclick="saveTikTokApp()">Save TikTok app</button>
-    ${f.source==="env"?`<p class="dim">Note: this server also has TikTok app settings in its environment variables, and those are used first.</p>`:""}
-    <p class="dim">After saving, go to My App and tap Connect TikTok. Log in with one TikTok account, tap Allow, then repeat for every account.</p></div>`}
-  if(ADMIN_TAB==="ai"){const f=await api("/api/admin/ai");
-    body=`<div class="card"><h2>AI Setup (Owner only)</h2>
-    <p class="${f.gemini?"good":"warn"}">${f.gemini?"Gemini key saved. Real Gemini video also needs Google billing ON.":"No Gemini key saved. Video Generator animated render works; real AI scenes will not work until Gemini key + billing are ready."}</p>
-    <p>${esc(f.message)}</p><div id="a-msg"></div>
-    <label>Gemini API key</label><input id="ai-gemini" type="password" autocomplete="off" placeholder="${f.gemini?"Saved — leave empty to keep":"Paste Gemini key — encrypted, never shown again"}">
-    <label>Search API key (optional)</label><input id="ai-search" type="password" autocomplete="off" placeholder="${f.search?"Saved — leave empty to keep":"Optional — research already uses public web search"}">
-    <button class="primary wide" onclick="saveAi()">Save AI setup</button>
-    <p class="dim">Customers never see these keys. Never send keys in chat.</p></div>`}
   if(ADMIN_TAB==="settings"){const b=PUB.brand;
     body=`<div class="card"><h2>Brand &amp; prices</h2><div id="a-msg"></div>
     <label>App name</label><input id="b-name" value="${esc(b.name)}">
@@ -562,11 +459,6 @@ async function saveFacebookApp(){
   try{const d=await api("/api/admin/facebook",{appId:$("#fb-appid").value,appSecret:$("#fb-secret").value});
   FLASH=d.message||"Meta app saved.";render()}catch(e){$("#a-msg").innerHTML=errBox(e)}
 }
-async function saveTikTokApp(){
-  try{const d=await api("/api/admin/tiktok",{clientKey:$("#tt-clientkey").value,clientSecret:$("#tt-secret").value});
-  FLASH=d.message||"TikTok app saved.";render()}catch(e){$("#a-msg").innerHTML=errBox(e)}
-}
-async function saveAi(){try{const d=await api("/api/admin/ai",{geminiKey:$("#ai-gemini").value,searchKey:$("#ai-search").value});FLASH=d.message;render()}catch(e){$("#a-msg").innerHTML=errBox(e)}}
 async function saveSettings(){
   const plans=PUB.plans.map((p,i)=>({...p,pricePkr:Number($("#pl-price-"+i).value),maxPages:Number($("#pl-pages-"+i).value),maxDevices:Number($("#pl-dev-"+i).value),defaultDays:Number($("#pl-days-"+i).value)}));
   await api("/api/admin/settings",{brand:{name:$("#b-name").value,tagline:$("#b-tagline").value,whatsapp:$("#b-wa").value,supportEmail:$("#b-email").value},plans});
@@ -574,20 +466,19 @@ async function saveSettings(){
 }
 boot().catch(e=>{app.innerHTML=`<div class="card"><h1>RozPage</h1><p class="bad">${esc(e.message)}</p><p>The server may still be starting. Wait a few seconds and refresh.</p></div>`});
 
-// ---- All-in-one modules UI ----
-let MODULE="home",RES={platform:"all",langs:["All Languages"],cats:[],mode:"fast",filter:"all",search:"",page:1},VID={uploads:[]};
-function moduleTabs(){const tabs=[["home","🏠 Dashboard"],["facebook","📘 Facebook Pages"],["tiktok","🎵 TikTok Accounts"],["video","🎬 Video Generator"],["research","🔎 Source Research"],["history","⚠️ History / Problems"]];
+// ---- Dashboard modules: Facebook Pages only ----
+let MODULE="home";
+function moduleTabs(){const tabs=[["home","🏠 Dashboard"],["facebook","📘 Facebook Pages"],["history","⚠️ History / Problems"]];
  return `<div class="card"><div class="row">${tabs.map(t=>`<button class="grow tab ${MODULE===t[0]?"on":""}" onclick="setModule('${t[0]}')">${t[1]}</button>`).join("")}</div>
- <p class="dim" style="margin:8px 0 0">Everything together: Facebook Pages + TikTok accounts + Video Generator + Source Research.</p></div>`;}
+ <p class="dim" style="margin:8px 0 0">RozPage is only for Facebook Pages: connect Facebook IDs, give every Page its own source and times, and videos upload automatically.</p></div>`;}
 function setModule(m){MODULE=m;VIEW="app";render();window.scrollTo(0,0)}
 async function overviewView(){
  const o=await api("/api/overview");const c=o.counts;
  const card=(n,l,m)=>`<button class="plan grow" onclick="setModule('${m}')"><div class="price">${n}</div>${l}</button>`;
  shell(moduleTabs()+`<div class="card"><h1>Your dashboard</h1><p class="dim">Tap any box to open it.</p>
- <div class="row">${card(c.pages,"Facebook Pages","facebook")}${card(c.tiktok,"TikTok Accounts","tiktok")}${card(c.videos,"Videos Ready","video")}</div>
- <div class="row" style="margin-top:8px">${card(c.creators,"Creators Found","research")}${card(c.suggested,"Suggested (Not on Facebook)","research")}${card(c.problems,"Problems","history")}</div>
- <p><span class="pill">Facebook IDs ${c.facebookIds}</span> <span class="pill">Posted/Scheduled ${c.posted}</span>
- <span class="pill">Plan limits: ${o.limits.research} research + ${o.limits.video} videos / month</span></p>
+ <div class="row">${card(c.pages,"Facebook Pages","facebook")}${card(c.facebookIds,"Facebook IDs","facebook")}${card(c.problems,"Problems","history")}</div>
+ <p><span class="pill">Running ${c.running}</span> <span class="pill">Paused ${c.paused}</span>
+ <span class="pill">Scheduled ${c.scheduled}</span> <span class="pill">Posted ${c.posted}</span> <span class="pill">Failed ${c.failed}</span></p>
  <div class="row"><a class="btn grow" href="/api/export.csv">⬇ Export Pages CSV</a><button class="grow" onclick="installHelp()">📱 Install App</button></div></div>
  <div class="card"><h2>Best Pages</h2>${o.best.length?o.best.map(b=>`<div class="item row"><span class="grow">${esc(b.name)}</span><span class="pill">${b.posted} posted/scheduled</span></div>`).join(""):'<p class="dim">Connect a Facebook ID to see Best Pages.</p>'}</div>
  <div class="card"><h2>Coming up (schedule calendar)</h2>${o.calendar.length?o.calendar.map(x=>`<div class="item">${when(x.at)} — ${esc(x.name)} <span class="pill">${esc(x.status)}</span></div>`).join(""):'<p class="dim">Nothing scheduled yet.</p>'}</div>
@@ -597,135 +488,9 @@ function installHelp(){alert("Install RozPage:\n\nAndroid: open this link in Chr
 async function historyView(){
  const o=await api("/api/overview");
  shell(moduleTabs()+`<div class="card"><h1>History / Problems</h1>
- <p class="${o.counts.problems?"bad":"good"}">${o.counts.problems?o.counts.problems+" problem(s) need attention. Open Facebook/TikTok/Video tab to see exact reason and Retry.":"No problems. Everything is clean."}</p>
+ <p class="${o.counts.problems?"bad":"good"}">${o.counts.problems?o.counts.problems+" problem(s) need attention. Open Facebook Pages to see the exact reason and Retry.":"No problems. Everything is clean."}</p>
  ${o.activity.map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join("")||'<p class="dim">No history yet.</p>'}</div>`);
 }
-async function researchView(){
- const meta=await api("/api/research/meta");
- const jobs=await api("/api/research/jobs");
- const data=await api(`/api/research/creators?filter=${RES.filter}&search=${encodeURIComponent(RES.search)}&page=${RES.page}`);
- const w=await api("/api/workspace").catch(()=>({pages:[]}));
- const banner=c=>c.fb_status==="not_found"?`<p class="bad" style="font-size:18px">🔴 NOT FOUND ON FACEBOOK</p>`
-  :c.fb_status==="available"?`<p class="good" style="font-size:18px">🟢 AVAILABLE ON FACEBOOK</p>`
-  :`<p class="warn" style="font-size:18px">🟡 FACEBOOK NOT CLEAR / NOT CHECKED</p>`;
- shell(moduleTabs()+`<div class="card"><h1>🔎 Source Research</h1>
- <p class="note">${esc(meta.note)}</p><div id="res-err"></div>
- <h2>Step 1 — Platform</h2><div class="row">${[["all","All"],["youtube","YouTube Shorts"],["tiktok","TikTok"],["instagram","Instagram"]].map(p=>`<button class="grow tab ${RES.platform===p[0]?"on":""}" onclick="RES.platform='${p[0]}';render()">${p[1]}</button>`).join("")}</div>
- <h2>Step 2 — Language</h2><p class="dim">All Languages is on by default. Tick languages to narrow.</p>
- <div style="max-height:150px;overflow:auto">${meta.languages.map(l=>`<label style="font-weight:400"><input type="checkbox" class="res-lang" value="${esc(l)}" ${RES.langs.includes(l)?"checked":""}> ${esc(l)}</label>`).join("")}</div>
- <h2>Step 3 — Category</h2>
- <div style="max-height:180px;overflow:auto">${meta.categories.map(c=>`<label style="font-weight:400"><input type="checkbox" class="res-cat" value="${esc(c)}" ${RES.cats.includes(c)?"checked":""}> ${esc(c)}</label>`).join("")}</div>
- <label>Mode</label><select id="res-mode"><option value="fast" ${RES.mode==="fast"?"selected":""}>Fast</option><option value="deep" ${RES.mode==="deep"?"selected":""}>Deep (more, slower)</option></select>
- <button class="primary wide" style="font-size:20px" onclick="startResearch()">▶ START RESEARCH</button>
- ${jobs.jobs.map(j=>`<div class="item"><span class="pill">${esc(j.status)}</span> ${esc(j.progress)} <small>${when(j.created_at)}</small>
- ${j.error?`<p class="bad">${esc(j.error)}</p>`:""}
- <div class="row"><button class="grow" onclick="researchJob(${j.id},'stop')">Stop</button><button class="grow" onclick="researchJob(${j.id},'retry')">Retry</button></div></div>`).join("")}
- </div>
- <div class="card"><h2>Add creator yourself</h2>
- <label>Platform</label><select id="man-platform"><option value="tiktok">TikTok</option><option value="youtube">YouTube Shorts</option><option value="instagram">Instagram</option></select>
- <label>Profile link</label><input id="man-url" placeholder="https://www.tiktok.com/@creator">
- <button class="wide" onclick="manualCreator()">Add creator</button></div>
- <div class="card"><h2>Creators (${data.counts.total})</h2>
- <div class="row">${[["all","All "+data.counts.total],["suggested","Suggested "+data.counts.suggested],["available","On Facebook "+data.counts.available],["not_clear","Not clear "+data.counts.notClear],["saved","Saved "+data.counts.saved],["ready","Ready "+data.counts.ready]].map(f=>`<button class="grow tab ${RES.filter===f[0]?"on":""}" onclick="RES.filter='${f[0]}';RES.page=1;render()">${f[1]}</button>`).join("")}</div>
- <label>Search</label><input value="${esc(RES.search)}" oninput="RES.search=this.value;RES.page=1;clearTimeout(window._rt);window._rt=setTimeout(render,500)" placeholder="Name, @handle, category">
- <p class="dim">Suggested = only creators NOT FOUND on Facebook. A suggestion is a chance to ask permission — not permission itself.</p>
- ${data.creators.map(c=>`<div class="item">${banner(c)}
- <strong style="font-size:18px">${esc(c.name)}</strong> <span class="pill">${esc(c.platform)}</span> <span class="pill">${esc(c.handle)}</span>
- <span class="pill">Score ${c.score}</span> ${c.ready?'<span class="pill">✅ READY</span>':""}<br>
- <small>${esc(c.category)} · ${esc(c.language)} · Followers: ${esc(c.followers)}</small>
- <p>${esc(c.reason)}</p>
- <div class="row"><a class="btn grow" target="_blank" rel="noopener" href="${esc(c.profile_url)}">Open Profile</a>
- <a class="btn grow" target="_blank" rel="noopener" href="${esc(c.fbSearchUrl)}">Find this user on Facebook</a>
- <a class="btn grow" target="_blank" rel="noopener" href="${esc(c.evidence_url||c.profile_url)}">Evidence</a></div>
- <div class="row"><button class="grow" onclick="creatorAction(${c.id},'fb-check')">Check Facebook</button>
- <button class="grow" onclick="creatorAction(${c.id},'mark-not-found')">I checked — not found</button>
- <button class="grow" onclick="creatorAction(${c.id},'save')">Save</button>
- <button class="grow" onclick="creatorAction(${c.id},'reject')">Reject</button></div>
- <label>Permission</label><select id="perm-${c.id}">
- <option value="unknown" ${c.permission==="unknown"?"selected":""}>Not asked yet</option>
- <option value="own" ${c.permission==="own"?"selected":""}>My own channel</option>
- <option value="permission" ${c.permission==="permission"?"selected":""}>Permission given</option></select>
- <button class="wide" onclick="creatorPermission(${c.id})">Save permission</button>
- <details><summary><strong>Copy permission message</strong></summary>
- <p>English</p><pre>${esc(c.permissionEn)}</pre><button class="wide" onclick="navigator.clipboard.writeText(${JSON.stringify(c.permissionEn)});alert('Copied')">Copy English</button>
- <p>Spanish</p><pre>${esc(c.permissionEs)}</pre><button class="wide" onclick="navigator.clipboard.writeText(${JSON.stringify(c.permissionEs)});alert('Copied')">Copy Spanish</button></details>
- <label>Use as source for Facebook Page</label><select id="use-page-${c.id}">
- ${(w.pages||[]).map(p=>`<option value="${p.id}">${esc(p.label||p.fb_name||p.page_id)}</option>`).join("")||'<option value="">No Page connected yet</option>'}</select>
- <button class="green wide" onclick="useSource(${c.id})">Use as source</button>
- </div>`).join("")||'<p class="dim">No creators here yet. Start research above.</p>'}
- ${data.total>RES.page*20?`<button class="primary wide" onclick="RES.page++;render()">Show more</button>`:""}
- </div>`);
-}
-async function startResearch(){try{RES.langs=[...document.querySelectorAll(".res-lang:checked")].map(x=>x.value);
- RES.cats=[...document.querySelectorAll(".res-cat:checked")].map(x=>x.value);RES.mode=$("#res-mode").value;
- const d=await api("/api/research/start",{platform:RES.platform,languages:RES.langs,categories:RES.cats,mode:RES.mode});
- FLASH=d.message;render();setTimeout(()=>{if(MODULE==="research")render()},8000);}catch(e){$("#res-err").innerHTML=errBox(e)}}
-async function researchJob(id,action){await api("/api/research/jobs",{id,action});render()}
-async function manualCreator(){try{const d=await api("/api/research/manual",{platform:$("#man-platform").value,url:$("#man-url").value});FLASH=d.message;render()}catch(e){alert(e.message)}}
-async function creatorAction(id,action){try{const d=await api("/api/research/action",{id,action});if(d.message)FLASH=d.message;render()}catch(e){alert(e.message)}}
-async function creatorPermission(id){await api("/api/research/action",{id,action:"permission",permission:$("#perm-"+id).value});FLASH="Permission saved.";render()}
-async function useSource(id){try{const d=await api("/api/research/action",{id,action:"use-source",targetType:"facebook",targetId:Number($("#use-page-"+id).value)});FLASH=d.message;setModule("facebook")}catch(e){alert(e.message)}}
-async function videoView(){
- const meta=await api("/api/video/meta");const data=await api("/api/video/jobs");
- const w=await api("/api/workspace").catch(()=>({pages:[],tiktokAccounts:[]}));
- shell(moduleTabs()+`<div class="card"><h1>🎬 Video Generator</h1>
- <p class="note">${esc(meta.note)}</p><div id="vid-err"></div>
- <h2>Step 1 — Niche + topic</h2>
- <label>Niche</label><select id="v-niche">${["Funny","Documentary","Finance","Stories","Horror","Kids","Product Ads","Motivation","Tech","History","Health"].map(n=>`<option>${n}</option>`).join("")}</select>
- <label>Topic / product name</label><input id="v-topic" placeholder="Example: funny cat, or Marwa perfume">
- <label>Script / caption lines (one line per scene)</label><textarea id="v-script" rows="4" placeholder="Line 1&#10;Line 2&#10;Tap the yellow basket to shop now"></textarea>
- <button class="wide" onclick="makeHooks()">✨ Make titles + hooks + hashtags</button><div id="v-hooks"></div>
- <h2>Step 2 — Size + length</h2>
- <label>Size</label><select id="v-size"><option>9:16</option><option>16:9</option><option>1:1</option></select>
- <label>Duration</label><select id="v-duration">${[10,15,20,30,60].map(n=>`<option ${n===15?"selected":""}>${n}</option>`).join("")}</select>
- <label>Captions</label><select id="v-captions"><option value="viral">Viral bold</option><option value="clean">Clean</option><option value="off">Off</option></select>
- <h2>Step 3 — Voice</h2>
- <label>Voice style</label><select id="v-voice"><option>Female warm</option><option>Male deep</option><option>Female energetic</option><option>Male calm</option></select>
- <button class="wide" onclick="previewVoice()">▶ Preview voice (phone voice)</button>
- <p class="dim">For a real voiceover in the video, upload your voice file below. Server AI voice needs Owner Gemini/TTS setup + billing.</p>
- <h2>Step 4 — Photos / clips</h2>
- <p class="warn">Product Ads: upload exact product photos. RozPage will not change shape, colour, logo or packaging. No character unless you upload one.</p>
- <label>Product / scene photos or clips (Flow, Meta, Kling clips welcome)</label>
- <input type="file" id="v-files" multiple accept="image/*,video/*">
- <label>Voice file (optional)</label><input type="file" id="v-voicefile" accept="audio/*">
- <label>Music file (optional)</label><input type="file" id="v-musicfile" accept="audio/*">
- <label>Cover text</label><input id="v-cover" placeholder="Big cover words">
- <button class="primary wide" style="font-size:20px" onclick="createVideo()">🎬 MAKE VIDEO</button></div>
- <div class="card"><h2>My videos</h2>
- ${data.jobs.map(j=>`<div class="item"><strong>${esc(j.title)}</strong> <span class="pill">${esc(j.status)} ${j.progress}%</span>
- <span class="pill">${esc(j.size)} · ${j.duration}s</span><br><small>${when(j.created_at)}</small>
- ${j.error?`<p class="bad">${esc(j.error)}</p>`:""}
- ${j.hooks&&j.hooks.titles?`<details><summary>Titles / hooks / hashtags</summary><pre>${esc(j.hooks.titles.join("\n"))}\n\n${esc((j.hooks.hooks||[]).join("\n"))}\n\n${esc(j.hooks.hashtags||"")}</pre></details>`:""}
- <div class="row">${j.downloadUrl?`<a class="btn green grow" href="${j.downloadUrl}">⬇ Download</a>`:""}
- <button class="grow" onclick="videoAction(${j.id},'retry')">Retry</button>
- <button class="danger grow" onclick="videoAction(${j.id},'delete')">Delete</button></div>
- ${j.status==="ready"?`<label>Send to Facebook Page</label><select id="send-fb-${j.id}">${(w.pages||[]).map(p=>`<option value="${p.id}">${esc(p.label||p.fb_name||p.page_id)}</option>`).join("")||'<option value="">No Page yet</option>'}</select>
- <button class="wide" onclick="sendVideo(${j.id},'facebook')">Send to Facebook queue</button>
- <label>Send to TikTok account</label><select id="send-tt-${j.id}">${(w.tiktokAccounts||[]).map(a=>`<option value="${a.id}">${esc(a.display_name)}</option>`).join("")||'<option value="">No TikTok account yet</option>'}</select>
- <button class="wide" onclick="sendVideo(${j.id},'tiktok')">Send to TikTok queue</button>`:""}
- </div>`).join("")||'<p class="dim">No videos yet. Make your first above.</p>'}
- <button class="wide" onclick="render()">Refresh progress</button></div>`);
-}
-function previewVoice(){const t=$("#v-script").value||$("#v-topic").value||"Welcome to RozPage";const u=new SpeechSynthesisUtterance(t);
- const vs=speechSynthesis.getVoices();const want=$("#v-voice").value;
- u.voice=vs.find(v=>/female|zira|samantha|aria/i.test(v.name)&&want.startsWith("Female"))||vs.find(v=>/male|david|daniel/i.test(v.name)&&want.startsWith("Male"))||vs[0];
- u.rate=1.1;speechSynthesis.speak(u);}
-async function makeHooks(){const d=await api("/api/video/hooks",{topic:$("#v-topic").value,niche:$("#v-niche").value});
- $("#v-hooks").innerHTML=`<pre>${esc(d.titles.join("\n"))}\n\n${esc(d.hooks.join("\n"))}\n\n${esc(d.hashtags)}</pre>`;}
-const fileData=f=>new Promise(res=>{const r=new FileReader();r.onload=()=>res({name:f.name,data:r.result});r.readAsDataURL(f)});
-async function createVideo(){try{const uploads=[];
- for(const f of $("#v-files").files)uploads.push(await fileData(f));
- if($("#v-voicefile").files[0])uploads.push({...await fileData($("#v-voicefile").files[0]),kind:"voice"});
- if($("#v-musicfile").files[0])uploads.push({...await fileData($("#v-musicfile").files[0]),kind:"music"});
- const script=($("#v-cover").value?$("#v-cover").value+"\n":"")+$("#v-script").value;
- const d=await api("/api/video/create",{niche:$("#v-niche").value,topic:$("#v-topic").value,title:$("#v-topic").value,script,
-  size:$("#v-size").value,duration:Number($("#v-duration").value),voice:$("#v-voice").value,captionStyle:$("#v-captions").value,uploads});
- FLASH=d.message;render();setTimeout(()=>{if(MODULE==="video")render()},6000);}catch(e){$("#vid-err").innerHTML=errBox(e)}}
-async function videoAction(id,action){await api("/api/video/jobs",{id,action});render()}
-async function sendVideo(id,type){try{const sel=type==="facebook"?$("#send-fb-"+id):$("#send-tt-"+id);
- const d=await api("/api/video/jobs",{id,action:"send",targetType:type,targetId:Number(sel.value)});FLASH=d.message;render()}catch(e){alert(e.message)}}
-
-
 </script>
 </body>
 </html>
