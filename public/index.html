@@ -431,13 +431,14 @@ async function adminView(){
   if(ADMIN_TAB==="facebook"){const f=await api("/api/admin/facebook");
     body=`<div class="card"><h2>Facebook Setup (Owner only)</h2>
     <p>This one Meta app powers the <strong>Connect Facebook ID</strong> button for you and your customers. Customers never see the App Secret.</p>
-    <p class="${f.configured?"good":"warn"}">${f.configured?"Meta app saved. Connect Facebook ID is ready for login.":"Connect Facebook ID is installed, but it will not work until this Meta app setup is saved."}</p>
+    <p class="${f.configured?"good":"warn"}">${f.configured?(f.configurationId?"Meta app saved with Configuration ID. Now test Connect Facebook ID with your own Facebook ID.":"Meta app saved, but no Configuration ID yet. Facebook Login for Business apps need the Configuration ID below, or Connect can fail."):"Connect Facebook ID is installed, but it will not work until this Meta app setup is saved."}</p>
     <h3>Owner checklist — one time only</h3>
     <ol><li>Finish Meta developer verification once, slowly. If Meta warns to slow down and no SMS code comes, stop — do not tap Send Verification again and do not add a credit card.</li>
-    <li>Create the Meta app, connect your business portfolio, add Facebook Login.</li>
-    <li>Paste the Redirect URI below into Facebook Login → Settings → Valid OAuth Redirect URIs.</li>
+    <li>Create the Meta app with the use case <strong>Manage everything on your Page</strong>. Add pages_show_list, pages_read_engagement and pages_manage_posts so they show Ready for testing.</li>
+    <li>Paste the Redirect URI below into Facebook Login for Business → Settings → Valid OAuth Redirect URIs, then Save Changes.</li>
+    <li>In Facebook Login for Business → Configurations, create a configuration (General, User access token) with only pages_show_list, pages_read_engagement and pages_manage_posts. Copy its Configuration ID into Step 4 below.</li>
     <li>In the Meta app settings, set Privacy Policy URL, Terms of Service URL and Data Deletion Instructions URL from the links below.</li>
-    <li>Save App ID + App Secret here. Customers never do this — they only tap Connect Facebook ID, log in, select Pages, Allow.</li>
+    <li>Save App ID + App Secret + Configuration ID here. Customers never do this — they only tap Connect Facebook ID, log in, select Pages, Allow.</li>
     <li>Test with your own Facebook ID first. Then submit for Meta App Review (pages_show_list, pages_read_engagement, pages_manage_posts) with a screencast showing: Connect Facebook ID → login → select Pages → Page card with source/times → Start → scheduled post in Meta Business Suite. Use a test user / test Page if Meta asks.</li>
     <li>Public customers can connect only after Meta approves the app. Until then, only app admins/developers/testers can log in.</li></ol>
     <p>Terms: <a href="${esc(f.links?.terms||"/terms")}" target="_blank" rel="noopener">${esc(f.links?.terms||"/terms")}</a><br>
@@ -450,6 +451,8 @@ async function adminView(){
     <p class="dim">In your Meta app: Facebook Login → Settings → Valid OAuth Redirect URIs → paste this exact link → Save.</p>
     <label>Step 2 — Meta App ID</label><input id="fb-appid" inputmode="numeric" value="${esc(f.appId)}" placeholder="Numbers only">
     <label>Step 3 — Meta App Secret</label><input id="fb-secret" type="password" autocomplete="off" placeholder="${f.secretSaved?"Saved — leave empty to keep it, or paste a new secret":"Paste the App Secret — encrypted, never shown again"}">
+    <label>Step 4 — Configuration ID</label><input id="fb-configid" inputmode="numeric" value="${esc(f.configurationId||"")}" placeholder="Numbers only — from Meta → Facebook Login for Business → Configurations">
+    <p class="dim">The Configuration ID is not a secret, so it stays visible here. Leave the box empty only if your Meta app is an old classic Facebook Login app.</p>
     <button class="primary wide" onclick="saveFacebookApp()">Save Meta app</button>
     ${f.source==="env"?`<p class="dim">Note: this server also has Facebook app settings in its environment variables, and those are used first.</p>`:""}
     <p class="dim">After saving, go to My App and tap the big Connect Facebook ID button. Log in with one Facebook ID, select your Pages, tap Allow, then tick your Pages in RozPage.</p></div>`}
@@ -475,7 +478,7 @@ async function importKey(){try{const d=await api("/api/admin/keys",{action:"impo
   FLASH="Existing key added: "+d.code;render()}catch(e){$("#a-msg").innerHTML=errBox(e)}}
 async function keyAction(id,action){await api("/api/admin/keys",{id,action});render()}
 async function saveFacebookApp(){
-  try{const d=await api("/api/admin/facebook",{appId:$("#fb-appid").value,appSecret:$("#fb-secret").value});
+  try{const d=await api("/api/admin/facebook",{appId:$("#fb-appid").value,appSecret:$("#fb-secret").value,configurationId:$("#fb-configid").value});
   FLASH=d.message||"Meta app saved.";render()}catch(e){$("#a-msg").innerHTML=errBox(e)}
 }
 async function saveSettings(){

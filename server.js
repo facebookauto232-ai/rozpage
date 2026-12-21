@@ -285,13 +285,22 @@ const FB_SCOPES = "pages_show_list,pages_read_engagement,pages_manage_posts";
 // The Meta app belongs to the RozPage owner. It can be set with environment
 // variables, or saved by the Owner in Admin (App Secret encrypted at rest,
 // never returned by the API). Customers never see it.
+// Facebook Login for Business apps reject the classic scope parameter and
+// need config_id instead (from Meta → Facebook Login for Business →
+// Configurations). The Configuration ID is not a secret, so the owner can
+// see it again in Admin. Empty = classic scope fallback.
+function cleanConfigurationId(value) {
+  return String(value || "").replace(/[\s-]/g, "");
+}
 function facebookConfig() {
+  const saved = getSetting("facebook_app", null);
+  const savedConfigId = cleanConfigurationId(saved?.configurationId || saved?.configId || "");
+  const configurationId = cleanConfigurationId(process.env.FACEBOOK_CONFIG_ID || "") || savedConfigId;
   const envId = String(process.env.FACEBOOK_APP_ID || "").trim();
   const envSecret = String(process.env.FACEBOOK_APP_SECRET || "").trim();
-  if (envId && envSecret) return { appId: envId, appSecret: envSecret, source: "env" };
-  const saved = getSetting("facebook_app", null);
+  if (envId && envSecret) return { appId: envId, appSecret: envSecret, configurationId, source: "env" };
   if (saved?.appId && saved?.secretEnc) {
-    try { return { appId: String(saved.appId), appSecret: decryptToken(saved.secretEnc), source: "admin" }; } catch { return null; }
+    try { return { appId: String(saved.appId), appSecret: decryptToken(saved.secretEnc), configurationId, source: "admin" }; } catch { return null; }
   }
   return null;
 }
@@ -1468,6 +1477,7 @@ async function api(req, path) {
     if (ownerOnly()) {
       out.appId = cfg?.appId || "";
       out.secretSaved = !!cfg;
+      out.configurationId = cfg?.configurationId || "";
       out.source = cfg?.source || null;
       out.redirectUri = facebookRedirectUri(req);
     }
@@ -1482,10 +1492,15 @@ async function api(req, path) {
     const state = randomBytes(32).toString("base64url");
     db.query("INSERT INTO fb_oauth_states(state_hash,account_id,session_id,expires_at,created_at) VALUES(?,?,?,?,?)")
       .run(sha256(state), account.id, auth.session.id, now() + 10 * 60000, now());
-    const url = `${FB_DIALOG}?${new URLSearchParams({
+    const params = {
       client_id: cfg.appId, redirect_uri: facebookRedirectUri(req), state,
-      scope: FB_SCOPES, response_type: "code",
-    })}`;
+      response_type: "code",
+    };
+    // Login for Business: config_id carries the Page permissions and Meta
+    // rejects scope with it. Classic apps keep the scope fallback.
+    if (cfg.configurationId) params.config_id = cfg.configurationId;
+    else params.scope = FB_SCOPES;
+    const url = `${FB_DIALOG}?${new URLSearchParams(params)}`;
     return json({ url });
   }
   if (path === "/api/facebook/connect/callback") {
@@ -1514,8 +1529,10 @@ async function api(req, path) {
       if (!me.id) throw new Error("Facebook did not return your Facebook ID. Tap Connect Facebook ID and try again.");
       try {
         const perms = await graphJson(`${GRAPH}/me/permissions`, { headers: { authorization: `Bearer ${userToken}` } });
-        const declined = (perms.data || []).filter((x) => x.status === "declined").map((x) => x.permission);
-        const needed = ["pages_show_list", "pages_manage_posts"].filter((x) => declined.includes(x));
+        const granted = new Set((perms.data || []).filter((x) => x.status === "granted").map((x) => x.permission));
+        // Missing (declined or never granted) Page permission is its own
+        // problem — never report it as "no Pages found" further down.
+        const needed = ["pages_show_list", "pages_manage_posts"].filter((x) => !granted.has(x));
         if (needed.length) throw new Error(`Facebook permission was not allowed (${needed.join(", ")}). Tap Connect Facebook ID again and Allow Page access, or RozPage cannot list and post to your Pages.`);
       } catch (e) { if (/permission was not allowed/.test(e.message)) throw e; }
       const fbUser = { id: String(me.id), name: String(me.name || "Facebook ID").slice(0, 120),
@@ -2153,7 +2170,7 @@ async function api(req, path) {
         if (body.clear) {
           setSetting("facebook_app", null);
           audit("facebook_app_cleared", "");
-          return json({ ok: true, configured: false, secretSaved: false, redirectUri: facebookRedirectUri(req) });
+          return json({ ok: true, configured: false, secretSaved: false, configurationId: "", redirectUri: facebookRedirectUri(req) });
         }
         const appId = String(body.appId || "").trim();
         const appSecret = String(body.appSecret || "").trim();
@@ -2161,16 +2178,26 @@ async function api(req, path) {
         const existing = facebookConfig();
         if (!appSecret && !existing) return fail("Paste the Meta App Secret. It is encrypted and never shown again.");
         if (appSecret && appSecret.length < 10) return fail("That App Secret looks too short. Copy the full secret from your Meta app.");
+        // Configuration ID: sent empty = clear it; not sent at all = keep saved.
+        const hasConfigField = Object.prototype.hasOwnProperty.call(body, "configurationId") || Object.prototype.hasOwnProperty.call(body, "configId");
+        const configurationId = hasConfigField
+          ? cleanConfigurationId(body.configurationId ?? body.configId)
+          : cleanConfigurationId(getSetting("facebook_app", {})?.configurationId || "");
+        if (configurationId && !/^\d{5,30}$/.test(configurationId))
+          return fail("Configuration ID must be numbers only. Copy it from Meta → Facebook Login for Business → Configurations, or leave the box empty.");
         setSetting("facebook_app", {
           appId,
           secretEnc: appSecret ? encryptToken(appSecret) : getSetting("facebook_app", {}).secretEnc,
+          configurationId,
         });
-        audit("facebook_app_saved", `App ID ending ${appId.slice(-4)}`);
-        return json({ ok: true, configured: true, appId, secretSaved: true, redirectUri: facebookRedirectUri(req), message: "Meta app saved. Now tap Connect Facebook ID in My App and log in with your Facebook ID." });
+        audit("facebook_app_saved", `App ID ending ${appId.slice(-4)}${configurationId ? ", Configuration ID saved" : ""}`);
+        return json({ ok: true, configured: true, appId, secretSaved: true, configurationId, redirectUri: facebookRedirectUri(req), message: configurationId
+          ? "Meta app saved with Configuration ID. Now tap Connect Facebook ID in My App and log in with your Facebook ID."
+          : "Meta app saved. If your Meta app uses Facebook Login for Business, also save its Configuration ID here, then tap Connect Facebook ID in My App." });
       }
       const cfg = facebookConfig();
       const base = facebookRedirectUri(req).replace("/api/facebook/connect/callback", "");
-      return json({ configured: !!cfg, appId: cfg?.appId || "", secretSaved: !!cfg, source: cfg?.source || null,
+      return json({ configured: !!cfg, appId: cfg?.appId || "", secretSaved: !!cfg, configurationId: cfg?.configurationId || "", source: cfg?.source || null,
         redirectUri: facebookRedirectUri(req), scopes: FB_SCOPES,
         links: { terms: `${base}/terms`, privacy: `${base}/privacy`, dataDeletion: `${base}/data-deletion` } });
     }
