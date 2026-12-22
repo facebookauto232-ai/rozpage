@@ -40,7 +40,7 @@ small{color:var(--dim)}pre{white-space:pre-wrap;background:var(--alt);padding:10
 <main id="app"><p>Loading RozPage…</p></main>
 <script>
 const $=s=>document.querySelector(s), app=$("#app");
-let PUB=null, ME=null, VIEW="home", QUEUE_SOURCE=null, QUEUE=[];
+let PUB=null, ME=null, VIEW="home", QUEUE_SOURCE=null, QUEUE=[], PAGE_TAB={}, Q_KIND="link";
 let FB_SEARCH="", FB_FILTER="all", FB_PAGE=1, FB_SELECTED=new Set(), FB_COLLAPSED=new Set(), FB_BULK_PREVIEW=null, PEND_SEARCH="";
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(path,body){
@@ -244,8 +244,37 @@ function fbPageCard(w,p){
   ${src.scan_status==="scanning"?`<br><span class="warn">Scanning… ${src.scan_found||0} short videos found so far</span>`
     :src.scan_status==="done"?`<br><span class="good">Scan done: ${src.scan_found||0} short videos found${src.scan_skipped_long?`, ${src.scan_skipped_long} long skipped`:""}</span>`
     :src.scan_error?`<br><span class="bad">${esc(src.scan_error)}</span>`:""}`:""}
-  <label>Own source link for this Page</label>
-  <input id="src-input-${p.id}" placeholder="https://www.tiktok.com/@youraccount" value="${esc(src?src.input:"")}">
+  ${(()=>{const tab=PAGE_TAB[p.id]||(src&&src.source_type==="upload"?"my":"link");const cats=w.categories||["Funny","Other"];const mv=w.myVideos||{};return `
+  <div class="row" role="tablist" aria-label="Video source for this Page" style="margin-top:12px">
+    <button type="button" id="tab-link-${p.id}" class="grow tab ${tab==="link"?"on":""}" style="font-size:17px;min-height:52px" onclick="setPageTab(${p.id},'link')">🔗 Source Link</button>
+    <button type="button" id="tab-my-${p.id}" class="grow tab ${tab==="my"?"on":""}" style="font-size:17px;min-height:52px" onclick="setPageTab(${p.id},'my')">📱 My Videos</button>
+  </div>
+  <p class="dim" style="margin:6px 0">One source is active at a time. Switching tabs does not delete the other saved setup or videos.</p>
+  <div id="panel-link-${p.id}" style="display:${tab==="link"?"block":"none"}">
+    <label>Own source link for this Page</label>
+    <input id="src-input-${p.id}" placeholder="https://www.tiktok.com/@youraccount" value="${esc(src?src.input:"")}">
+    <small class="dim">TikTok, YouTube Shorts or Instagram link. Only short vertical videos are used.</small>
+  </div>
+  <div id="panel-my-${p.id}" style="display:${tab==="my"?"block":"none"}">
+    <label>Video category</label>
+    <select id="src-category-${p.id}" onchange="document.querySelector('#custom-wrap-${p.id}').style.display=this.value==='Other'?'block':'none'">
+      ${cats.map(c=>`<option value="${esc(c)}" ${src&&src.category===c?"selected":""}>${esc(c)}</option>`).join("")}
+    </select>
+    <div id="custom-wrap-${p.id}" style="display:${src&&src.category==="Other"?"block":"none"}">
+      <label>Your category name</label><input id="src-custom-${p.id}" placeholder="Example: Village Life" value="${esc(src?src.custom_category||"":"")}">
+    </div>
+    <p><span class="pill">Saved My Videos: ${mv.used||0} / ${mv.limit==null?"Unlimited":mv.limit}</span>
+    <span class="pill">One video up to ${mv.maxFileMb||200} MB</span></p>
+    <label>Choose many videos from your phone</label>
+    <input type="file" id="my-files-${p.id}" accept="video/mp4,video/quicktime,video/x-m4v,video/webm,video/x-matroska,.mp4,.mov,.m4v,.webm,.mkv" multiple>
+    <label><input type="checkbox" id="my-rights-${p.id}"> These are my own videos, or I have permission to post them.</label>
+    <button type="button" class="primary wide" style="font-size:17px;min-height:52px" onclick="uploadMyVideos(${p.id})">⬆ Upload My Videos</button>
+    <div id="my-progress-${p.id}" style="display:none;margin:8px 0"><progress id="my-bar-${p.id}" max="100" value="0" style="width:100%;height:22px"></progress>
+    <small id="my-progress-text-${p.id}">Uploading… keep this page open.</small></div>
+    <div id="my-msg-${p.id}"></div>
+    ${src?`<button type="button" class="wide" onclick="openQueue(${src.id},false,'my')">See My Videos (${(src.myCounts?.waiting||0)+(src.myCounts?.failed||0)})</button>`:""}
+    <small class="dim">After a video posts and its Story is done, RozPage deletes the saved file to free space. The same video will not post again on this Page.</small>
+  </div>`})()}
   <div class="row"><span class="grow"><label>Videos/day</label><select id="src-perday-${p.id}" onchange="drawPageTimes(${p.id})">
     ${[1,2,3].map(n=>`<option ${perDay===n?"selected":""}>${n}</option>`).join("")}</select></span>
   </div><details><summary>More options</summary><label>Mode</label><select id="src-mode-${p.id}">
@@ -256,9 +285,9 @@ function fbPageCard(w,p){
   <input id="src-tags-${p.id}" placeholder="#motivation #pakistan" value="${esc(src?src.fixed_hashtags:"")}">
   <label class="story-toggle"><input type="checkbox" id="src-story-${p.id}" ${!src||src.story_enabled?"checked":""}>
   <span><strong>Also post to Story</strong><br><small>Same video also goes on this Page Story when it posts. ON is recommended.</small></span></label>
-  <button class="primary wide" onclick="savePageSource(${p.id},${src?src.id:"null"})">Save source &amp; plan</button>
+  <button class="primary wide" onclick="savePageSource(${p.id},${src?src.id:"null"})"id="save-src-${p.id}">Save source &amp; plan</button>
   ${src?`<button class="${src.status==="paused"?"green":""} wide" style="font-size:18px" onclick="sourceStatus(${src.id},'${src.status==="paused"?"running":"paused"}')">${src.status==="paused"?"▶ Start Uploading":"⏸ Pause Uploading"}</button>
-  <button class="wide" onclick="openQueue(${src.id})">See Source Videos (${(src.counts.waiting||0)+(src.counts.failed||0)})</button>
+  <button class="wide" onclick="openQueue(${src.id},false,(PAGE_TAB[${p.id}]||'${src.source_type==="upload"?"my":"link"}'))">See Videos (${(src.counts.waiting||0)+(src.counts.failed||0)} waiting/failed)</button>
   <details><summary><strong>More actions</strong></summary><div class="row">
   <button class="grow" onclick="runNow(${src.id})">Post / schedule next now</button>
   <button class="grow" onclick="scanSourceUi(${src.id})">Scan all short videos</button>
@@ -300,11 +329,41 @@ function drawPageTimes(id){
   const old=[...document.querySelectorAll(".src-time-"+id)].map(x=>x.value);
   $("#src-times-"+id).innerHTML=Array.from({length:n},(_,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="src-time-${id}" value="${old[i]||d[i]}">`).join("");
 }
+function setPageTab(pageId,tab){
+  PAGE_TAB[pageId]=tab;
+  const link=$("#panel-link-"+pageId),my=$("#panel-my-"+pageId);
+  if(link)link.style.display=tab==="link"?"block":"none";
+  if(my)my.style.display=tab==="my"?"block":"none";
+  $("#tab-link-"+pageId)?.classList.toggle("on",tab==="link");
+  $("#tab-my-"+pageId)?.classList.toggle("on",tab==="my");
+  const save=$("#save-src-"+pageId);if(save)save.textContent=tab==="my"?"Save My Videos & plan":"Save source & plan";
+}
+function uploadMyVideos(pageId){
+  const input=$("#my-files-"+pageId),msg=$("#my-msg-"+pageId),wrap=$("#my-progress-"+pageId),bar=$("#my-bar-"+pageId),txt=$("#my-progress-text-"+pageId);
+  const files=[...(input?.files||[])];
+  if(!files.length){msg.innerHTML='<p class="bad">Tap Choose videos and pick at least one video from your phone.</p>';return}
+  if(!$("#my-rights-"+pageId)?.checked){msg.innerHTML='<p class="bad">Please tick the box first: these are my own videos, or I have permission to post them.</p>';return}
+  const fd=new FormData();fd.append("pageRowId",pageId);fd.append("rights","true");
+  fd.append("category",$("#src-category-"+pageId)?.value||"Funny");fd.append("customCategory",$("#src-custom-"+pageId)?.value||"");
+  files.forEach(f=>fd.append("videos",f,f.name));
+  wrap.style.display="block";bar.value=0;txt.textContent=`Uploading ${files.length} video(s)… 0% Keep this page open.`;
+  msg.innerHTML="";
+  const xhr=new XMLHttpRequest();xhr.open("POST","/api/my-videos/upload");xhr.withCredentials=true;
+  xhr.upload.onprogress=e=>{if(e.lengthComputable){const pc=Math.round(e.loaded*100/e.total);bar.value=pc;txt.textContent=`Uploading ${files.length} video(s)… ${pc}% Keep this page open.`}};
+  xhr.onload=async()=>{let d={};try{d=JSON.parse(xhr.responseText||"{}")}catch{}
+    if(xhr.status>=200&&xhr.status<300){bar.value=100;txt.textContent="Upload finished. Saving list…";
+      FLASH=d.message+((d.errors||[]).length?" "+d.errors.join(" "):"");PAGE_TAB[pageId]="my";await render();
+      if(d.sourceId)openQueue(d.sourceId,false,"my");
+    }else{wrap.style.display="none";msg.innerHTML=`<p class="bad">${esc(d.error||"Upload failed. Check internet, then tap Upload My Videos again. Your chosen videos stay selected for retry.")}</p>`}};
+  xhr.onerror=()=>{wrap.style.display="none";msg.innerHTML='<p class="bad">Internet stopped during upload. Your chosen videos stay selected — tap Upload My Videos again to retry. Already saved videos will not duplicate.</p>'};
+  xhr.send(fd);
+}
 async function savePageSource(pageId,sourceId){
   try{const d=await api("/api/sources",{id:sourceId||undefined,pageRowId:pageId,input:$("#src-input-"+pageId).value,
     videosPerDay:Number($("#src-perday-"+pageId).value),times:[...document.querySelectorAll(".src-time-"+pageId)].map(x=>x.value),
     startDate:new Date().toISOString().slice(0,10),scheduleMode:$("#src-mode-"+pageId).value,
-    fixedHashtags:$("#src-tags-"+pageId).value,tzOffsetMinutes:-new Date().getTimezoneOffset(),safeMode:true,storyEnabled:$("#src-story-"+pageId).checked});
+    fixedHashtags:$("#src-tags-"+pageId).value,tzOffsetMinutes:-new Date().getTimezoneOffset(),safeMode:true,storyEnabled:$("#src-story-"+pageId).checked,
+    sourceType:PAGE_TAB[pageId]||"link",category:$("#src-category-"+pageId)?.value||"Funny",customCategory:$("#src-custom-"+pageId)?.value||""});
   QUEUE_SOURCE=d.source.id;FLASH=[d.warning,d.note].filter(Boolean).join(" ");render()}
   catch(e){FLASH=e.message;render()}
 }
@@ -360,39 +419,42 @@ async function scanSourceUi(id){try{const d=await api("/api/sources/scan",{id});
  }catch(e){FLASH=e.message;render()}}
 async function queuePage(id,page){Q_PAGE=page;openQueue(id,true)}
 async function queueSearch(id,v){Q_SEARCH=v;Q_PAGE=1;openQueue(id,true)}
-async function queueSelectAll(id,on){await api("/api/queue/select-all",{sourceId:id,selected:on});openQueue(id,true)}
-async function openQueue(id,keep){
-  QUEUE_SOURCE=id;
-  const d=await api(`/api/queue?sourceId=${id}&page=${Q_PAGE}&per=50&search=${encodeURIComponent(Q_SEARCH)}`);QUEUE=d.items;
+async function queueSelectAll(id,on){await api("/api/queue/select-all",{sourceId:id,selected:on,kind:Q_KIND});openQueue(id,true,Q_KIND)}
+async function openQueue(id,keep,kind){
+  QUEUE_SOURCE=id;if(kind)Q_KIND=kind;
+  const d=await api(`/api/queue?sourceId=${id}&kind=${Q_KIND}&page=${Q_PAGE}&per=50&search=${encodeURIComponent(Q_SEARCH)}`);QUEUE=d.items;
   const box=$("#queue-box");if(!box)return;
   const sc=d.scan||{};
-  box.innerHTML=`<div class="card"><h2>Step 3 — Source Videos (${d.total} short videos)</h2>
+  box.innerHTML=`<div class="card"><h2>Step 3 — ${Q_KIND==="my"?"My Videos":"Source Videos"} (${d.total} waiting/failed)</h2><p class="dim">Scheduled and posted videos disappear from this list. RozPage remembers them privately so the same video never posts again on this Page.</p>
   ${sc.status==="scanning"?`<p class="warn">Scanning… ${sc.found||0} short videos found so far. This list updates by itself.</p>`
     :sc.status==="done"?`<p class="good">Scan done: ${sc.found||0} short videos found${sc.skippedLong?`, ${sc.skippedLong} long/horizontal skipped`:""}. Only short vertical videos are here.</p>`
     :sc.error?`<p class="bad">${esc(sc.error)}</p>`:""}
-  <div class="row"><button class="primary grow" onclick="scanSourceUi(${id})">🔎 Scan all short videos again</button>
+  <div class="row">${Q_KIND==="link"?`<button class="primary grow" onclick="scanSourceUi(${id})">🔎 Scan all short videos again</button>`:""}
   <button class="grow" onclick="queueSelectAll(${id},true)">Select All</button>
   <button class="grow" onclick="queueSelectAll(${id},false)">Untick All</button></div>
   <input placeholder="Search these videos…" value="${esc(Q_SEARCH)}" onchange="queueSearch(${id},this.value)">
-  <p class="dim">Showing ${QUEUE.length} of ${d.total} videos (page ${d.page} of ${d.pages}). Videos download automatically when their posting/scheduling time comes.</p>
+  <p class="dim">Showing ${QUEUE.length} of ${d.total} videos (page ${d.page} of ${d.pages}). ${Q_KIND==="my"?"Use ↑ ↓ to change posting order.":"Videos download automatically when their posting/scheduling time comes."}</p>
   <div id="q-err"></div>
-  <details><summary>Add video links manually</summary>
+  ${Q_KIND==="link"?`<details><summary>Add video links manually</summary>
   <textarea id="q-links" rows="4" placeholder="Paste video links, one per line"></textarea>
   <label><input type="checkbox" id="q-rights"> These are my own videos, or I have permission to post them.</label>
-  <button class="wide" onclick="addVideos(${id})">Add videos to queue</button></details>
-  ${QUEUE.map((q,i)=>`<div class="item"><div class="row">${q.thumbnail_url?`<img loading="lazy" decoding="async" src="${esc(q.thumbnail_url)}" alt="" style="width:64px;height:96px;object-fit:cover;border-radius:8px">`:""}
+  <button class="wide" onclick="addVideos(${id})">Add videos to queue</button></details>`:""}
+  ${QUEUE.map((q,i)=>`<div class="item"><div class="row">${q.thumbUrl||q.thumbnail_url?`<img loading="lazy" decoding="async" src="${esc(q.thumbUrl||q.thumbnail_url)}" alt="" style="width:64px;height:96px;object-fit:cover;border-radius:8px">`:""}
     <span class="grow"><strong>#${(d.page-1)*d.per+i+1} ${esc(q.title||"Video")}</strong><br>
     <span class="pill">${esc(q.status)}</span> <small>${when(q.scheduled_at)}</small><br>
-    <a href="${esc(q.video_url)}" target="_blank" rel="noopener">${esc(q.video_url.slice(0,80))}</a>
+    ${q.kind==="upload"?`<small>${esc(q.original_name||"My video")}${q.file_size?` · ${(q.file_size/1048576).toFixed(1)} MB`:""} · ${esc(q.category||"")}</small>`:`<a href="${esc(q.video_url)}" target="_blank" rel="noopener">${esc((q.video_url||"").slice(0,80))}</a>`}
     ${q.fb_link?`<br><a href="${esc(q.fb_link)}" target="_blank" rel="noopener">Open on Facebook</a>`:""}
     ${q.error?`<p class="bad">${esc(q.error)}</p>`:""}
     ${q.story_status&&q.story_status!=="none"?`<br><span class="pill">Story: ${esc(q.story_status)}</span>${q.story_due_at&&q.story_status==="waiting"?` <small>${when(q.story_due_at)}</small>`:""}${q.story_error?`<br><small class="${q.story_status==="failed"?"bad":"warn"}">${esc(q.story_error)}</small>`:""}`:""}</span></div>
     <label><input type="checkbox" ${q.selected?"checked":""} onchange="toggleVideo(${q.id},this.checked)"> Use this video</label>
     ${q.status==="failed"?`<button onclick="retryVideo(${q.id})">Retry</button>`:""}
+    ${q.kind==="upload"?`<button onclick="moveVideo(${q.id},'up')">↑ Up</button><button onclick="moveVideo(${q.id},'down')">↓ Down</button>
+    <button class="danger" onclick="deleteVideo(${q.id})">Delete</button>`:""}
     ${q.status==="posted"&&["failed","skipped"].includes(q.story_status)?`<button onclick="retryStory(${q.id})">Retry Story</button>`:""}
     <div class="note" style="margin:8px 0;white-space:pre-line;overflow-wrap:anywhere"><small><strong>WILL POST AS</strong>${q.captionEdited?" (your edited caption)":" (automatic title + 5 hashtags)"}</small><br>${esc(q.postCaption||q.caption||q.title||"")}</div>
+    ${q.kind==="upload"?`<details><summary>Edit video title</summary><input id="title-${q.id}" value="${esc(q.title||"")}"><button onclick="saveVideoTitle(${q.id})">Save title</button><small> Category title + 5 hashtags update automatically.</small></details>`:""}
     <details><summary>Edit caption</summary><textarea id="cap-${q.id}" rows="4" placeholder="Leave empty for automatic title + 5 hashtags">${esc(q.captionEdited?q.caption:"")}</textarea>
-    <button onclick="saveCaption(${q.id})">Save my caption</button><small> Empty = automatic title + 5 hashtags for this video. Your typed caption is never overwritten.</small></details></div>`).join("")||`<p class="dim">No videos yet. Tap Scan all short videos.</p>`}
+    <button onclick="saveCaption(${q.id})">Save my caption</button><small> Empty = automatic title + 5 hashtags for this video. Your typed caption is never overwritten.</small></details></div>`).join("")||`<p class="dim">${Q_KIND==="my"?"No My Videos waiting. Upload videos from the Page card above.":"No videos yet. Tap Scan all short videos."}</p>`}
   <div class="row"><button class="grow" ${d.page<=1?"disabled":""} onclick="queuePage(${id},${d.page-1})">← Previous 50</button>
   <button class="grow" ${d.page>=d.pages?"disabled":""} onclick="queuePage(${id},${d.page+1})">Next 50 →</button></div></div>`;
   if(!keep)box.scrollIntoView({behavior:"smooth"});
@@ -407,6 +469,9 @@ async function addVideos(id){try{const d=await api("/api/queue/add",{sourceId:id
 async function toggleVideo(id,selected){await api("/api/queue/update",{id,selected});render()}
 async function retryVideo(id){try{await api("/api/queue/update",{id,retry:true})}catch(e){FLASH=e.message}render()}
 async function retryStory(id){try{const d=await api("/api/queue/update",{id,storyRetry:true});FLASH=d.story?.storyStatus==="posted"?"Story posted ✓":d.story?.reason||d.story?.error||"Story retry queued."}catch(e){FLASH=e.message}render()}
+async function moveVideo(id,move){await api("/api/queue/update",{id,move});openQueue(QUEUE_SOURCE,true,Q_KIND)}
+async function deleteVideo(id){if(!confirm("Delete this saved video from RozPage? It will not post."))return;try{const d=await api("/api/queue/update",{id,delete:true});FLASH=d.message}catch(e){FLASH=e.message}render()}
+async function saveVideoTitle(id){await api("/api/queue/update",{id,title:$("#title-"+id).value});FLASH="Video title saved.";render()}
 async function saveCaption(id){await api("/api/queue/update",{id,caption:$("#cap-"+id).value});FLASH="Caption saved. Automatic captions will not overwrite it.";render()}
 
 let ADMIN_TAB="dashboard";

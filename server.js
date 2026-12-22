@@ -13,7 +13,7 @@
 import { Database } from "bun:sqlite";
 import { createHash, pbkdf2Sync, randomBytes, createCipheriv, createDecipheriv, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, existsSync, writeFileSync, unlinkSync } from "node:fs";
-import { join, extname } from "node:path";
+import { join, extname, resolve, sep } from "node:path";
 
 const PORT = Number(process.env.PORT || 8080);
 const DATA_DIR = process.env.DATA_DIR || "./data";
@@ -422,6 +422,7 @@ function postCaptionFor(item, source, downloadTitle = "") {
     const caption = String(item.caption).trim();
     return { title: caption.split("\n")[0].slice(0, 250), hashtags: [...new Set(caption.match(/#[\p{L}\p{N}_]+/gu) || [])], caption, edited: true };
   }
+  if (item.kind === "upload") return categoryCaption(item, source);
   const raw = [item.caption, item.title, downloadTitle].find((x) => String(x || "").trim()) || "";
   return { ...buildAutoCaption(raw, source?.fixed_hashtags, { accountName: source?.account_name, videoUrl: item.video_url }), edited: false };
 }
@@ -460,6 +461,94 @@ addColumn("queue_items", "story_due_at", "story_due_at INTEGER");
 addColumn("queue_items", "story_next_attempt_at", "story_next_attempt_at INTEGER");
 addColumn("queue_items", "story_posted_at", "story_posted_at INTEGER");
 db.exec("CREATE INDEX IF NOT EXISTS idx_queue_story_due ON queue_items(story_status, story_due_at);");
+// My Videos (Hira 2026-12-22): every Page has Source Link + My Videos tabs.
+// One source row keeps both setups; source_type is the active tab, so
+// switching never deletes the other tab's saved link/videos/queue.
+addColumn("sources", "source_type", "source_type TEXT NOT NULL DEFAULT 'link'");
+addColumn("sources", "category", "category TEXT NOT NULL DEFAULT 'Funny'");
+addColumn("sources", "custom_category", "custom_category TEXT NOT NULL DEFAULT ''");
+addColumn("queue_items", "kind", "kind TEXT NOT NULL DEFAULT 'link'");
+addColumn("queue_items", "file_name", "file_name TEXT");
+addColumn("queue_items", "file_hash", "file_hash TEXT");
+addColumn("queue_items", "file_size", "file_size INTEGER");
+addColumn("queue_items", "mime_type", "mime_type TEXT");
+addColumn("queue_items", "original_name", "original_name TEXT");
+addColumn("queue_items", "thumb_name", "thumb_name TEXT");
+addColumn("queue_items", "sort_order", "sort_order INTEGER NOT NULL DEFAULT 0");
+db.exec("CREATE INDEX IF NOT EXISTS idx_queue_kind_status ON queue_items(source_id,kind,status,sort_order,id)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_queue_file_hash ON queue_items(file_hash)");
+const VIDEO_CATEGORIES = ["Funny","Vlogging","Food","Travel","History","Facts","Animals","Cricket/Sports","Motivation","Business/Finance","Tech/AI","Health/Fitness","Beauty/Fashion","Kids","Stories/Drama","Horror","Documentary","Islamic","Education","Cars","Gaming","Music","News","Other"];
+const CATEGORY_CAPTIONS = {
+ Funny:{tags:["#funny","#comedy"],titles:["Wait for the funny ending","This made everyone laugh","Funny moment you cannot miss","Try not to laugh at this"]},
+ Vlogging:{tags:["#vlog","#dailyvlog"],titles:["A day in my life","Come along with me today","My daily vlog moment","Behind the scenes of my day"]},
+ Food:{tags:["#foodie","#recipe"],titles:["Easy and tasty food idea","This food looks so delicious","Simple recipe to try at home","Food lovers must watch this"]},
+ Travel:{tags:["#travel","#travelreels"],titles:["A beautiful place to visit","Travel moment worth seeing","Exploring this amazing place","Journey to a beautiful destination"]},
+ History:{tags:["#history","#historyfacts"],titles:["A moment from history","History you should know","The story behind this place","An important chapter of history"]},
+ Facts:{tags:["#facts","#didyouknow"],titles:["A fact you did not know","Interesting fact for today","Did you know this?","One amazing fact in seconds"]},
+ Animals:{tags:["#animals","#animallovers"],titles:["This animal moment is adorable","Animals are truly amazing","Cute animal moment of the day","Watch this lovely animal"]},
+ "Cricket/Sports":{tags:["#cricket","#sports"],titles:["What a sporting moment","Cricket fans must watch this","The match moment everyone talks about","Unbelievable sports action"]},
+ Motivation:{tags:["#motivation","#successmindset"],titles:["Never give up on your goal","Discipline beats talent every day","One step closer to success","Believe in yourself and keep going"]},
+ "Business/Finance":{tags:["#business","#businesstips"],titles:["Smart business lesson for today","Money tip everyone should know","Grow your business step by step","Business idea worth learning"]},
+ "Tech/AI":{tags:["#technology","#ai"],titles:["New technology you should see","AI is changing everything","Smart tech tip for everyone","Future technology is here"]},
+ "Health/Fitness":{tags:["#health","#fitness"],titles:["Stay healthy and strong","Simple fitness habit for daily life","Take care of your health today","Small healthy change, big result"]},
+ "Beauty/Fashion":{tags:["#beauty","#fashionreels"],titles:["Beautiful look of the day","Simple beauty tip to try","Fashion style worth seeing","Glow up with this easy idea"]},
+ Kids:{tags:["#kids","#familyfun"],titles:["Fun learning for kids","Happy kids, happy moments","A sweet moment for children","Kids will love this"]},
+ "Stories/Drama":{tags:["#story","#drama"],titles:["A story that touches the heart","Watch this emotional story","Every story has a lesson","Drama moment you cannot miss"]},
+ Horror:{tags:["#horror","#scary"],titles:["Do not watch this alone","A scary moment in the dark","Horror story begins here","Something strange happened here"]},
+ Documentary:{tags:["#documentary","#facts"],titles:["The real story behind it","Documentary moment worth watching","Discover the truth behind this","A journey into real life"]},
+ Islamic:{tags:["#islamic","#islamicreminder"],titles:["A beautiful Islamic reminder","Peace for the heart today","Reminder for every Muslim","Words that bring peace"]},
+ Education:{tags:["#education","#learning"],titles:["Learn something new today","Easy lesson for everyone","Knowledge is power","One useful lesson in seconds"]},
+ Cars:{tags:["#cars","#carreels"],titles:["This car looks amazing","Car lovers must watch this","Power and style together","Dream car moment"]},
+ Gaming:{tags:["#gaming","#gamer"],titles:["Epic gaming moment","Gamers must watch this","What a game play","Level up with this moment"]},
+ Music:{tags:["#music","#musicreels"],titles:["Feel the music","A song for your heart","Music moment of the day","Listen and relax"]},
+ News:{tags:["#news","#breakingnews"],titles:["Important update for today","Latest news you should know","News update in seconds","What happened today"]},
+ Other:{tags:["#creator","#reelsvideo"],titles:["Watch this amazing video","A moment worth sharing","New video for you today","Do not miss this moment"]}
+};
+function categoryCaption(item, source) {
+  const cat = VIDEO_CATEGORIES.includes(source?.category) ? source.category : "Other";
+  const spec = CATEGORY_CAPTIONS[cat] || CATEGORY_CAPTIONS.Other;
+  const custom = cat === "Other" ? String(source?.custom_category || "").trim().slice(0, 40) : "";
+  const fileTitle = captionTitle(String(item.original_name || item.title || "").replace(/\.[a-z0-9]{2,5}$/i, "").replace(/[_-]+/g, " "), {});
+  const generic = /^(vid|img|video|movie|clip|reel|short|new video|untitled|screen recording|whatsapp video|facebook|tiktok|youtube|instagram)[\s\d_-]*$/i.test(fileTitle) || fileTitle.length < 8;
+  const seedText = String(item.file_hash || item.id || item.video_url || "1");
+  let seed = 0; for (const ch of seedText) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+  const title = generic ? spec.titles[seed % spec.titles.length] : fileTitle;
+  const fixed = [...new Set(String(source?.fixed_hashtags || "").split(/[\s,]+/).map(normalizeTag).filter(Boolean))];
+  const tags = []; const add = t => { if (t && tags.length < 5 && !tags.includes(t)) tags.push(t); };
+  spec.tags.forEach(add); if (custom) add(normalizeTag(custom));
+  fixed.slice(0, 2).forEach(add);
+  ["#fbreels", "#viralreels", "#trendingreels", "#reels"].forEach(add);
+  [...fixed, ...spec.tags].forEach(add);
+  return { title, hashtags: tags.slice(0, 5), caption: `${title}\n\n${tags.slice(0, 5).join(" ")}`, edited: false, category: custom || cat };
+}
+function myVideoLimit(account) {
+  const lic = licenseFor(account);
+  return lic.planKey === "owner" ? Infinity : lic.planKey === "agency" ? 500 : lic.planKey === "pro" ? 200 : lic.planKey === "starter" ? 50 : 10;
+}
+function myVideoUsed(accountId) {
+  return db.query(`SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id
+    WHERE s.account_id=? AND q.kind='upload' AND q.file_name IS NOT NULL AND q.status IN ('waiting','working','scheduled','failed')`).get(accountId).n;
+}
+const MY_VIDEO_MAX_BYTES = Math.max(1024, Number(process.env.ROZPAGE_MY_VIDEO_MAX_BYTES) || 200 * 1024 * 1024);
+function uploadFilePath(item) {
+  if (!item?.file_name) return null;
+  const base = resolve(DATA_DIR, "my-videos");
+  const full = resolve(base, String(item.file_name));
+  return full.startsWith(base + sep) ? full : null;
+}
+function deleteUploadFile(item) {
+  const full = uploadFilePath(item); if (!full) return false;
+  try { unlinkSync(full); } catch {}
+  if (item.thumb_name) { const t = uploadFilePath({ file_name: item.thumb_name }); if (t) try { unlinkSync(t); } catch {} }
+  db.query("UPDATE queue_items SET file_name=NULL, thumb_name=NULL, updated_at=? WHERE id=?").run(now(), item.id);
+  return true;
+}
+function cleanupPostedUploads() {
+  const rows = db.query(`SELECT * FROM queue_items WHERE kind='upload' AND status='posted' AND file_name IS NOT NULL
+    AND (story_status IN ('posted','skipped','off','none') OR (story_status='failed' AND story_next_attempt_at IS NULL))`).all();
+  for (const r of rows) deleteUploadFile(r);
+  return rows.length;
+}
 // Hidden per-Page fingerprint ledger: survives queue-row deletion/hiding and
 // source replacement, so one video can never post twice on the same Page.
 db.exec(`CREATE TABLE IF NOT EXISTS page_video_ledger (
@@ -470,6 +559,7 @@ db.exec(`CREATE TABLE IF NOT EXISTS page_video_ledger (
   UNIQUE(account_id, page_id, fingerprint))`);
 function videoFingerprint(rawUrl) {
   const raw = String(rawUrl || "").trim();
+  if (raw.startsWith("myvideo://")) return `file:${raw.slice(10).toLowerCase()}`;
   try {
     const u = new URL(raw); const host = u.hostname.toLowerCase().replace(/^www\./, "");
     const path = u.pathname.replace(/\/+$/, "");
@@ -494,11 +584,13 @@ function queueDuplicateOnPage(accountId, pageId, fingerprint, exceptItemId = nul
   return rows.some((r) => r.id !== exceptItemId && videoFingerprint(r.video_url) === fingerprint);
 }
 function backfillVideoLedger() {
-  const rows = db.query(`SELECT q.id,q.video_url,q.fb_video_id,q.status,s.account_id,p.page_id
+  const rows = db.query(`SELECT q.id,q.video_url,q.file_hash,q.fb_video_id,q.status,s.account_id,p.page_id
     FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id
     WHERE q.status IN ('scheduled','posted')`).all();
-  for (const r of rows) db.query(`INSERT OR IGNORE INTO page_video_ledger(account_id,page_id,fingerprint,queue_item_id,fb_video_id,status,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?)`).run(r.account_id, String(r.page_id), videoFingerprint(r.video_url), r.id, r.fb_video_id, r.status, now(), now());
+  for (const r of rows) { db.query(`INSERT OR IGNORE INTO page_video_ledger(account_id,page_id,fingerprint,queue_item_id,fb_video_id,status,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?)`).run(r.account_id, String(r.page_id), r.file_hash ? `file:${r.file_hash}` : videoFingerprint(r.video_url), r.id, r.fb_video_id, r.status, now(), now());
+    if (r.file_hash) db.query(`INSERT OR IGNORE INTO page_video_ledger(account_id,page_id,fingerprint,queue_item_id,fb_video_id,status,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?)`).run(r.account_id, String(r.page_id), videoFingerprint(r.video_url), r.id, r.fb_video_id, r.status, now(), now()); }
 }
 backfillVideoLedger();
 // Safe Mode pacing (2026-12-22 fix): Facebook gave Funny world a
@@ -566,6 +658,7 @@ function reconcileScheduled() {
       story_due_at=CASE WHEN ? AND story_status='none' THEN scheduled_at ELSE story_due_at END
       WHERE id=? AND status='scheduled'`).run(r.story_enabled ? 1 : 0, r.story_enabled ? 1 : 0, r.id);
   }
+  cleanupPostedUploads();
   return due.length;
 }
 // Heal pre-fix damage once: videos failed only because of Facebook's
@@ -812,6 +905,7 @@ function plainScanBlock(source,e){
 }
 const scanningNow = new Set();
 async function scanSource(source) {
+  if ((source.source_type || 'link') !== 'link') return { found: 0, added: 0, error: 'My Videos is active for this Page. Switch to Source Link to scan a link.' };
   if (scanningNow.has(source.id)) return;
   scanningNow.add(source.id);
   const upd = (status, found, added, skipped, error) => db.query(
@@ -888,9 +982,22 @@ async function downloadVideo(url) {
     return { bytes, title: "", durationSec: null };
   } finally { try { unlinkSync(out); } catch {} }
 }
+async function videoBytesFor(item) {
+  if (item.kind === "upload") {
+    const full = uploadFilePath(item);
+    if (!full || !existsSync(full)) throw new Error("Your saved My Videos file is missing on the server. Upload this video again, then retry.");
+    const bytes = await Bun.file(full).arrayBuffer();
+    if (!bytes.byteLength) throw new Error("Your saved My Videos file is empty. Upload this video again, then retry.");
+    return { bytes, title: item.original_name || item.title || "", durationSec: null };
+  }
+  return downloadVideo(item.video_url);
+}
 async function uploadToFacebook(page, item, source, scheduledAt) {
   const token = decryptToken(page.token_enc);
-  const { bytes, title } = await downloadVideo(item.video_url);
+  const { bytes, title } = await videoBytesFor(item);
+  const fileHash = createHash("sha256").update(Buffer.from(bytes)).digest("hex");
+  if (item.kind !== "upload" && ledgerExists(source.account_id, page.page_id, `file:${fileHash}`, item.id)) throw new Error("DUPLICATE_FILE_ON_PAGE");
+  item._fileHash = fileHash;
   const caption = postCaptionFor(item, source, title).caption;
   const form = new FormData();
   form.append("source", new Blob([bytes], { type: "video/mp4" }), "video.mp4");
@@ -943,7 +1050,7 @@ function storySkipReason(bytes, probe) {
 }
 async function uploadStoryToFacebook(page, item, source) {
   const token = decryptToken(page.token_enc);
-  const { bytes, durationSec } = await downloadVideo(item.video_url);
+  const { bytes, durationSec } = await videoBytesFor(item);
   const probe = await probeStoryVideo(bytes, durationSec);
   const skip = storySkipReason(bytes, probe);
   if (skip) return { skippedStory: true, reason: skip };
@@ -1017,19 +1124,17 @@ async function processStory(itemId) {
     }
     if (r.skippedStory) {
       db.query("UPDATE queue_items SET story_status='skipped', story_error=?, story_next_attempt_at=NULL, updated_at=? WHERE id=?").run(r.reason, now(), item.id);
+      cleanupPostedUploads();
       logActivity(source.account_id, "story_skipped", `${page.label}: ${r.reason}`);
       return { ok: true, storyStatus: "skipped", reason: r.reason };
     }
     db.query("UPDATE queue_items SET story_status='posted', story_id=?, story_error=NULL, story_attempts=0, story_next_attempt_at=NULL, story_posted_at=?, updated_at=? WHERE id=?")
       .run(r.storyId, now(), now(), item.id);
+    cleanupPostedUploads();
     logActivity(source.account_id, "story_posted", `${page.label}: Story posted for the same video.`);
     return { ok: true, storyStatus: "posted", storyId: r.storyId };
   } catch (e) {
     const message = String(e.message || e).slice(0, 600);
-    const definiteNoPost = /download failed|resolver returned|over 300 MB|Facebook said:|Facebook returned HTTP|posting limit|limit how often/i.test(message);
-    if (definiteNoPost) releaseLedger();
-    else db.query("UPDATE page_video_ledger SET status='uncertain', updated_at=? WHERE account_id=? AND page_id=? AND fingerprint=?")
-      .run(now(), source.account_id, String(page.page_id), fingerprint);
     if (isFbRateLimit(message)) {
       const until = now() + FB_COOLDOWN_MS;
       db.query("UPDATE queue_items SET story_status='waiting', story_error=?, story_next_attempt_at=?, updated_at=? WHERE id=?")
@@ -1042,6 +1147,7 @@ async function processStory(itemId) {
     const retryAt = (!isFbRestriction(message) && attempts < 3) ? now() + [3600000, 14400000, 43200000][attempts - 1] : null;
     db.query("UPDATE queue_items SET story_status='failed', story_error=?, story_attempts=?, story_next_attempt_at=?, updated_at=? WHERE id=?")
       .run(`Story failed: ${message} The main post is safe.`, attempts, retryAt, now(), item.id);
+    cleanupPostedUploads();
     logActivity(source.account_id, "story_failed", `${page.label}: Story failed. ${message} Main post is safe.`);
     return { ok: false, storyStatus: "failed", error: message };
   }
@@ -1054,6 +1160,7 @@ async function processItem(itemId, mode) {
   const page = source && db.query("SELECT * FROM pages WHERE id=?").get(source.page_row_id);
   if (!source || !page) throw new Error("The source or Page for this video no longer exists.");
   if (page.connection_status === "disconnected") return { skipped: true, reason: "disconnected" };
+  if ((item.kind || 'link') !== (source.source_type || 'link')) return { skipped: true, reason: 'other_tab' };
   if (source.status !== "running") return { skipped: true, reason: "paused" };
   if (source.cooldown_until && source.cooldown_until > now())
     return { skipped: true, reason: "cooldown", nextTryAt: source.cooldown_until };
@@ -1061,10 +1168,11 @@ async function processItem(itemId, mode) {
   if (!account || account.status === "blocked" || licenseFor(account).status !== "active") return { skipped: true, reason: "license" };
   const claim = db.query("UPDATE queue_items SET status='working', updated_at=? WHERE id=? AND status IN ('waiting','failed') AND (fb_video_id IS NULL OR fb_video_id='')").run(now(), item.id);
   if (!claim.changes) return { skipped: true, reason: "already_claimed" };
-  const fingerprint = videoFingerprint(item.video_url);
+  const fingerprint = item.file_hash ? `file:${item.file_hash}` : videoFingerprint(item.video_url);
   const prior = ledgerExists(source.account_id, page.page_id, fingerprint, item.id);
   if (prior) {
     db.query("UPDATE queue_items SET status='duplicate', selected=0, error=?, updated_at=? WHERE id=?").run("Already posted or scheduled on this Page, so RozPage will not post it again.", now(), item.id);
+    if (item.kind === 'upload') deleteUploadFile(item);
     return { skipped: true, reason: "duplicate_on_page" };
   }
   db.query(`INSERT INTO page_video_ledger(account_id,page_id,fingerprint,queue_item_id,status,created_at,updated_at) VALUES(?,?,?,?, 'claimed',?,?)
@@ -1088,11 +1196,25 @@ async function processItem(itemId, mode) {
         storyOn ? 1 : 0, storyOn ? 1 : 0, r.scheduled ? when : now(), now(), item.id);
     db.query("UPDATE page_video_ledger SET status=?, fb_video_id=?, updated_at=? WHERE account_id=? AND page_id=? AND fingerprint=?")
       .run(r.scheduled ? "scheduled" : "posted", r.fbVideoId, now(), source.account_id, String(page.page_id), fingerprint);
+    const freshItem = db.query("SELECT * FROM queue_items WHERE id=?").get(item.id);
+    const knownHash = freshItem.file_hash || item._fileHash;
+    if (knownHash) {
+      if (!freshItem.file_hash) db.query("UPDATE queue_items SET file_hash=? WHERE id=?").run(knownHash, item.id);
+      db.query(`INSERT INTO page_video_ledger(account_id,page_id,fingerprint,queue_item_id,fb_video_id,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(account_id,page_id,fingerprint) DO UPDATE SET queue_item_id=excluded.queue_item_id,fb_video_id=excluded.fb_video_id,status=excluded.status,updated_at=excluded.updated_at`)
+        .run(source.account_id, String(page.page_id), `file:${knownHash}`, item.id, r.fbVideoId, r.scheduled ? "scheduled" : "posted", now(), now());
+    }
+    cleanupPostedUploads();
     logActivity(source.account_id, r.scheduled ? "scheduled" : "posted", `${page.label}: video ${r.scheduled ? "scheduled on Facebook" : "posted"} (${r.fbLink})`);
     return { ok: true, status: r.scheduled ? "scheduled" : "posted", fbLink: r.fbLink };
   } catch (e) {
     const message = String(e.message || e).slice(0, 600);
-    const definiteNoPost = /download failed|resolver returned|over 300 MB|Facebook said:|Facebook returned HTTP|posting limit|limit how often/i.test(message);
+    if (message === "DUPLICATE_FILE_ON_PAGE") {
+      releaseLedger();
+      db.query("UPDATE queue_items SET status='duplicate', selected=0, error=?, updated_at=? WHERE id=?").run("This exact video already posted or is scheduled on this Page, so RozPage will not post it again.", now(), item.id);
+      return { skipped: true, reason: "duplicate_on_page" };
+    }
+    const definiteNoPost = /download failed|resolver returned|over 300 MB|missing on the server|file is empty|Facebook said:|Facebook returned HTTP|posting limit|limit how often/i.test(message);
     if (definiteNoPost) releaseLedger();
     else db.query("UPDATE page_video_ledger SET status='uncertain', updated_at=? WHERE account_id=? AND page_id=? AND fingerprint=?")
       .run(now(), source.account_id, String(page.page_id), fingerprint);
@@ -1281,7 +1403,7 @@ async function workerTick() {
   workerRunning = true;
   try {
     setSetting("worker_last_at", now());
-    reconcileScheduled(); healRateLimitDamage();
+    reconcileScheduled(); healRateLimitDamage(); cleanupPostedUploads();
     // Auto-resume only Safe Mode cooldown pauses whose cooldown has ended.
     // Manual pauses and pre-fix limit pauses (check Page Quality first)
     // stay paused until Hira taps Start.
@@ -1299,16 +1421,16 @@ async function workerTick() {
       WHERE status='failed' AND next_attempt_at IS NOT NULL AND next_attempt_at<=? AND attempts<3`).run(now(),now());
     if(retry.changes) console.log(`Worker auto-retry queued ${retry.changes} item(s).`);
     const stale=db.query(`SELECT * FROM sources WHERE status='running' AND auto_rescan=1
-      AND platform IN ('youtube','tiktok','instagram') AND (scan_at IS NULL OR scan_at<?)
+      AND COALESCE(source_type,'link')='link' AND platform IN ('youtube','tiktok','instagram') AND (scan_at IS NULL OR scan_at<?)
       AND COALESCE(scan_status,'idle')<>'scanning' ORDER BY COALESCE(scan_at,0) LIMIT 2`).all(now()-86400000);
     for(const src of stale){ if(!scanningNow.has(src.id)) scanSource(src).catch(()=>{}); }
     const due = db.query(`SELECT q.id FROM queue_items q JOIN sources s ON s.id=q.source_id
-      WHERE q.status='waiting' AND q.selected=1 AND s.status='running' AND q.scheduled_at IS NOT NULL AND q.scheduled_at <= ?
+      WHERE q.status='waiting' AND q.selected=1 AND COALESCE(q.kind,'link')=COALESCE(s.source_type,'link') AND s.status='running' AND q.scheduled_at IS NOT NULL AND q.scheduled_at <= ?
       AND (s.cooldown_until IS NULL OR s.cooldown_until<=?)
       ORDER BY q.scheduled_at LIMIT 8`).all(now(), now());
     for (const r of due) { const res = await processItem(r.id, "publish"); if (res.rateLimited) break; }
     const ahead = db.query(`SELECT q.id FROM queue_items q JOIN sources s ON s.id=q.source_id
-      WHERE q.status='waiting' AND q.selected=1 AND s.status='running' AND s.schedule_mode='facebook'
+      WHERE q.status='waiting' AND q.selected=1 AND COALESCE(q.kind,'link')=COALESCE(s.source_type,'link') AND s.status='running' AND s.schedule_mode='facebook'
       AND (s.cooldown_until IS NULL OR s.cooldown_until<=?)
       AND q.scheduled_at > ? AND q.scheduled_at <= ? ORDER BY q.scheduled_at LIMIT 4`)
       .all(now(), now() + 10 * 60000, now() + FB_SCHEDULE_WINDOW_MS);
@@ -1335,7 +1457,7 @@ setTimeout(workerTick, envMs("ROZPAGE_WORKER_FIRST_MS", 15000));
 // ---------------------------------------------------------------------------
 function reslot(source) {
   const times = JSON.parse(source.times || '["19:00"]').slice(0, Math.max(1, source.videos_per_day));
-  const items = db.query("SELECT * FROM queue_items WHERE source_id=? AND selected=1 AND status IN ('waiting','failed') ORDER BY priority DESC, id").all(source.id);
+  const items = db.query("SELECT * FROM queue_items WHERE source_id=? AND COALESCE(kind,'link')=? AND selected=1 AND status IN ('waiting','failed') ORDER BY priority DESC, sort_order, id").all(source.id, source.source_type || 'link');
   const [y, m, d] = source.start_date.split("-").map(Number);
   let slot = 0;
   const taken = new Set(db.query("SELECT scheduled_at FROM queue_items WHERE source_id=? AND status IN ('scheduled','posted') AND scheduled_at IS NOT NULL").all(source.id).map((r) => r.scheduled_at));
@@ -1352,7 +1474,7 @@ function reslot(source) {
     db.query("UPDATE queue_items SET scheduled_at=?, updated_at=? WHERE id=?").run(at, now(), item.id);
     taken.add(at);
   }
-  db.query("UPDATE queue_items SET scheduled_at=NULL WHERE source_id=? AND selected=0 AND status='waiting'").run(source.id);
+  db.query("UPDATE queue_items SET scheduled_at=NULL WHERE source_id=? AND status='waiting' AND (selected=0 OR COALESCE(kind,'link')<>?)").run(source.id, source.source_type || 'link');
 }
 
 // ---------------------------------------------------------------------------
@@ -1625,12 +1747,12 @@ async function moduleApi(req,path,body,account,ownerOnly){
    problems:db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='failed'").get(account.id).n,
    posted:db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='posted'").get(account.id).n};
   const best=db.query(`SELECT p.label name,COUNT(q.id) posted FROM pages p LEFT JOIN sources s ON s.page_row_id=p.id LEFT JOIN queue_items q ON q.source_id=s.id AND q.status IN('posted','scheduled') WHERE p.account_id=? GROUP BY p.id ORDER BY posted DESC LIMIT 5`).all(account.id);
-  const calendar=db.query(`SELECT q.scheduled_at at,p.label name,q.status FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id WHERE s.account_id=? AND q.scheduled_at>? ORDER BY q.scheduled_at LIMIT 30`).all(account.id,now()-86400000);
+  const calendar=db.query(`SELECT q.scheduled_at at,p.label name,q.status FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id WHERE s.account_id=? AND q.status IN ('waiting','scheduled') AND q.scheduled_at>? ORDER BY q.scheduled_at LIMIT 30`).all(account.id,now()-86400000);
   counts.waiting=db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='waiting' AND q.selected=1").get(account.id).n;
   const analytics=analyticsFor(account,28), safe=safeModeFor(account);
   return json({counts,best:analytics.best,calendar,analytics,safeMode:safe,
    worker:{lastAt:getSetting("worker_last_at",null),everyMinutes:5,autoRetry:true,autoRescanDaily:true},
-   activity:db.query("SELECT * FROM activity_log WHERE account_id=? ORDER BY id DESC LIMIT 20").all(account.id)});
+   activity:db.query("SELECT * FROM activity_log WHERE account_id=? AND kind NOT IN ('posted','scheduled','story_posted') ORDER BY id DESC LIMIT 20").all(account.id)});
  }
  if(path==="/api/export.csv"){
   const rows=db.query("SELECT label,page_id,fb_user_name,connection_status FROM pages WHERE account_id=?").all(account.id);
@@ -1650,7 +1772,7 @@ async function moduleApi(req,path,body,account,ownerOnly){
  }
  if(path==="/api/export-queue.csv"||path==="/api/export-history.csv"){
   const rows=db.query(`SELECT p.label page,s.platform,q.title,q.video_url,q.status,q.scheduled_at,q.fb_link,q.error,q.attempts,q.updated_at
-   FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id WHERE s.account_id=?
+   FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id WHERE s.account_id=? AND q.status IN ('waiting','failed','working','scheduled')
    ORDER BY q.scheduled_at DESC LIMIT 10000`).all(account.id);
   const csv="Page,Platform,Title,Video URL,Status,Scheduled,Fecebook link,Error,Attempts,Updated\n".replace("Fecebook","Facebook")+
    rows.map(r=>[r.page,r.platform,r.title,r.video_url,r.status,r.scheduled_at?new Date(r.scheduled_at).toISOString():"",r.fb_link||"",r.error||"",r.attempts||0,new Date(r.updated_at).toISOString()].map(csvCell).join(",")).join("\n");
@@ -1667,11 +1789,11 @@ async function moduleApi(req,path,body,account,ownerOnly){
   const mine="source_id IN (SELECT id FROM sources WHERE account_id=?)";
   if(action==="retry-failed")changed=db.query(`UPDATE queue_items SET status='waiting',error=NULL,attempts=0,next_attempt_at=NULL,updated_at=?
    WHERE ${mine} AND status='failed' AND source_id IN (SELECT id FROM sources WHERE account_id=? AND (cooldown_until IS NULL OR cooldown_until<=?))`).run(now(),account.id,account.id,now()).changes;
-  else if(action==="clear-failed")changed=db.query(`DELETE FROM queue_items WHERE ${mine} AND status='failed'`).run(account.id).changes;
+  else if(action==="clear-failed"){for(const r of db.query(`SELECT q.* FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='failed'`).all(account.id))deleteUploadFile(r);changed=db.query(`DELETE FROM queue_items WHERE ${mine} AND status='failed'`).run(account.id).changes;}
   else if(action==="pause-all")changed=db.query("UPDATE sources SET status='paused',updated_at=? WHERE account_id=? AND status='running'").run(now(),account.id).changes;
   else if(action==="resume-all")changed=db.query("UPDATE sources SET status='running',cooldown_until=NULL,problem_message=NULL,updated_at=? WHERE account_id=? AND status='paused' AND (cooldown_until IS NULL OR cooldown_until<=?)").run(now(),account.id,now()).changes;
   else if(action==="shuffle"){
-   const rows=db.query(`SELECT q.id FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='waiting' AND q.selected=1`).all(account.id);
+   const rows=db.query(`SELECT q.id FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='waiting' AND q.selected=1 AND COALESCE(q.kind,'link')=COALESCE(s.source_type,'link')`).all(account.id);
    for(const r of rows){db.query("UPDATE queue_items SET priority=?,updated_at=? WHERE id=?").run(Math.floor(Math.random()*1000000),now(),r.id);changed++;}
   } else if(action==="selected-first"){
    changed=db.query(`UPDATE queue_items SET priority=priority+1000000,updated_at=? WHERE ${mine} AND status='waiting' AND selected=1`).run(now(),account.id).changes;
@@ -1806,7 +1928,7 @@ async function moduleApi(req,path,body,account,ownerOnly){
 
 
 async function api(req, path) {
-  const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+  const body = req.method === "POST" && !(req.headers.get("content-type") || "").includes("multipart/form-data") ? await req.json().catch(() => ({})) : {};
   const auth = accountFromRequest(req);
   const account = auth?.account;
   const ownerOnly = () => account && account.role === "owner";
@@ -2237,10 +2359,8 @@ async function api(req, path) {
       if (item.status === "posted") return fail("This video is already posted on TikTok. Delete it inside TikTok if needed.");
       db.query("DELETE FROM tiktok_queue WHERE id=?").run(item.id);
     } else {
-      if (typeof body.selected === "boolean") db.query("UPDATE tiktok_queue SET selected=?, updated_at=? WHERE id=?").run(body.selected ? 1 : 0, now(), item.id);
+    if (typeof body.selected === "boolean") db.query("UPDATE tiktok_queue SET selected=?, updated_at=? WHERE id=?").run(body.selected ? 1 : 0, now(), item.id);
       if (typeof body.caption === "string") db.query("UPDATE tiktok_queue SET caption=?, updated_at=? WHERE id=?").run(body.caption.slice(0, 2200), now(), item.id);
-      if (body.moveFront) db.query("UPDATE queue_items SET priority=priority+1000000, updated_at=? WHERE id=?").run(now(), item.id);
-    if (body.retry && item.status === "failed") db.query("UPDATE queue_items SET attempts=0, next_attempt_at=NULL WHERE id=?").run(item.id);
     if (body.retry && item.status === "failed") {
         if (item.publish_id) return fail("TikTok already started this post, so RozPage will not start it again. Check the TikTok account first.");
         db.query("UPDATE tiktok_queue SET status='waiting', error=NULL, next_attempt_at=NULL, updated_at=? WHERE id=?").run(now(), item.id);
@@ -2285,6 +2405,8 @@ async function api(req, path) {
     const sourcesRows = db.query("SELECT * FROM sources WHERE account_id=? ORDER BY id").all(account.id).map((s) => ({
       ...s, times: JSON.parse(s.times || "[]"),
       counts: Object.fromEntries(db.query("SELECT status, COUNT(*) n FROM queue_items WHERE source_id=? GROUP BY status").all(s.id).map((r) => [r.status, r.n])),
+      linkCounts: Object.fromEntries(db.query("SELECT status, COUNT(*) n FROM queue_items WHERE source_id=? AND COALESCE(kind,'link')='link' GROUP BY status").all(s.id).map((r) => [r.status, r.n])),
+      myCounts: Object.fromEntries(db.query("SELECT status, COUNT(*) n FROM queue_items WHERE source_id=? AND kind='upload' GROUP BY status").all(s.id).map((r) => [r.status, r.n])),
       scheduledUntil: db.query("SELECT MAX(scheduled_at) t FROM queue_items WHERE source_id=? AND status='scheduled'").get(s.id)?.t ?? null,
       storyCounts: Object.fromEntries(db.query("SELECT story_status, COUNT(*) n FROM queue_items WHERE source_id=? GROUP BY story_status").all(s.id).map((r) => [r.story_status, r.n])),
       scheduleWindowDays: 14,
@@ -2303,10 +2425,12 @@ async function api(req, path) {
       posted: sourcesRows.reduce((n, x) => n + (x.counts.posted || 0), 0),
       failed: sourcesRows.reduce((n, x) => n + (x.counts.failed || 0), 0),
     };
-    return json({ pages: pagesRows, sources: sourcesRows, fbCounts,
+    const limit = myVideoLimit(account);
+    return json({ pages: pagesRows, sources: sourcesRows, fbCounts, categories: VIDEO_CATEGORIES,
+      myVideos: { used: myVideoUsed(account.id), limit: limit === Infinity ? null : limit, maxFileMb: Math.round(MY_VIDEO_MAX_BYTES / 1048576) },
       facebookIdentities: db.query("SELECT * FROM fb_identities WHERE account_id=? ORDER BY name").all(account.id).map(fbIdentityView),
       license: licenseFor(account),
-      activity: db.query("SELECT * FROM activity_log WHERE account_id=? ORDER BY id DESC LIMIT 50").all(account.id) });
+      activity: db.query("SELECT * FROM activity_log WHERE account_id=? AND kind NOT IN ('posted','scheduled','story_posted') ORDER BY id DESC LIMIT 50").all(account.id) });
   }
   if (path === "/api/pages" && req.method === "POST") {
     return fail("Pages connect with a Facebook ID now. Tap Connect Facebook ID, log in, and select your Pages. There is no token to paste.", 410);
@@ -2379,7 +2503,7 @@ async function api(req, path) {
     for (const r of rows.filter((x) => x.status === "good")) {
       const platform = /tiktok\.com/.test(r.source) ? "tiktok" : /youtube\.com|youtu\.be/.test(r.source) ? "youtube" : /instagram\.com/.test(r.source) ? "instagram" : "other";
       const existing = db.query("SELECT * FROM sources WHERE account_id=? AND page_row_id=? ORDER BY id LIMIT 1").get(account.id, r.pageId);
-      if (existing) db.query("UPDATE sources SET platform=?, input=?, updated_at=? WHERE id=?").run(platform, r.source.slice(0, 500), now(), existing.id);
+      if (existing) db.query("UPDATE sources SET platform=?, input=?, source_type='link', updated_at=? WHERE id=?").run(platform, r.source.slice(0, 500), now(), existing.id);
       else db.query(`INSERT INTO sources(account_id,page_row_id,platform,input,videos_per_day,times,start_date,tz_offset_minutes,created_at,updated_at)
         VALUES(?,?,?,?,1,'["19:00"]',?,300,?,?)`).run(account.id, r.pageId, platform, r.source.slice(0, 500),
         new Date().toISOString().slice(0, 10), now(), now());
@@ -2407,7 +2531,7 @@ async function api(req, path) {
   }
   if (path === "/api/pages/delete" && req.method === "POST") {
     const p = ownPage(account, body.id); if (!p) return fail("Page not found.", 404);
-    for (const s of db.query("SELECT id FROM sources WHERE page_row_id=?").all(p.id)) db.query("DELETE FROM queue_items WHERE source_id=?").run(s.id);
+    for (const s of db.query("SELECT id FROM sources WHERE page_row_id=?").all(p.id)) { for (const q of db.query("SELECT * FROM queue_items WHERE source_id=?").all(s.id)) deleteUploadFile(q); db.query("DELETE FROM queue_items WHERE source_id=?").run(s.id); }
     db.query("DELETE FROM sources WHERE page_row_id=?").run(p.id);
     db.query("DELETE FROM pages WHERE id=?").run(p.id);
     return json({ ok: true });
@@ -2415,9 +2539,13 @@ async function api(req, path) {
   if (path === "/api/sources" && req.method === "POST") {
     const blocked = work(); if (blocked) return blocked;
     const page = ownPage(account, body.pageRowId); if (!page) return fail("Choose one of your Pages first.");
-    const input = String(body.input || "").trim();
-    if (!/^https?:\/\//.test(input)) return fail("Paste the full source link (starting with https://).");
-    const platform = /tiktok\.com/.test(input) ? "tiktok" : /youtube\.com|youtu\.be/.test(input) ? "youtube" : /instagram\.com/.test(input) ? "instagram" : "other";
+    const sourceType = body.sourceType === "my" || body.sourceType === "upload" ? "upload" : "link";
+    const existingForPage = db.query("SELECT * FROM sources WHERE account_id=? AND page_row_id=? ORDER BY id LIMIT 1").get(account.id, page.id);
+    const input = String(body.input || existingForPage?.input || "").trim();
+    if (sourceType === "link" && !/^https?:\/\//.test(input)) return fail("Paste the full source link (starting with https://), or tap My Videos to use your own phone videos.");
+    const platform = sourceType === "upload" && !input ? "myvideos" : /tiktok\.com/.test(input) ? "tiktok" : /youtube\.com|youtu\.be/.test(input) ? "youtube" : /instagram\.com/.test(input) ? "instagram" : "other";
+    const category = VIDEO_CATEGORIES.includes(body.category) ? body.category : (existingForPage?.category || "Funny");
+    const customCategory = String(body.customCategory ?? existingForPage?.custom_category ?? "").trim().slice(0, 40);
     const perDay = Math.min(3, Math.max(1, Number(body.videosPerDay) || 1));
     let times = (Array.isArray(body.times) ? body.times : []).filter((t) => /^\d{2}:\d{2}$/.test(t)).slice(0, perDay);
     while (times.length < perDay) times.push(["09:00", "14:00", "19:00", "21:00"][times.length] || "19:00");
@@ -2427,21 +2555,21 @@ async function api(req, path) {
     const fields = [account.id, page.id, platform, input.slice(0, 500), String(body.accountName || "").slice(0, 120), perDay, JSON.stringify(times),
       /^\d{4}-\d{2}-\d{2}$/.test(body.startDate || "") ? body.startDate : new Date().toISOString().slice(0, 10),
       Math.max(-720, Math.min(840, Number(body.tzOffsetMinutes ?? 300))), body.scheduleMode === "daily" ? "daily" : "facebook",
-      String(body.fixedHashtags || "").slice(0, 300), body.safeMode === false ? 0 : 1, body.storyEnabled === false ? 0 : 1];
-    let source = body.id ? ownSource(account, body.id) : null;
+      String(body.fixedHashtags || "").slice(0, 300), body.safeMode === false ? 0 : 1, body.storyEnabled === false ? 0 : 1, sourceType, category, customCategory];
+    let source = body.id ? ownSource(account, body.id) : existingForPage;
     if (source) {
-      db.query(`UPDATE sources SET page_row_id=?, platform=?, input=?, account_name=?, videos_per_day=?, times=?, start_date=?, tz_offset_minutes=?, schedule_mode=?, fixed_hashtags=?, safe_mode=?, story_enabled=?, updated_at=? WHERE id=?`)
-        .run(fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7], fields[8], fields[9], fields[10], fields[11], fields[12], now(), source.id);
+      db.query(`UPDATE sources SET page_row_id=?, platform=?, input=?, account_name=?, videos_per_day=?, times=?, start_date=?, tz_offset_minutes=?, schedule_mode=?, fixed_hashtags=?, safe_mode=?, story_enabled=?, source_type=?, category=?, custom_category=?, updated_at=? WHERE id=?`)
+        .run(fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7], fields[8], fields[9], fields[10], fields[11], fields[12], fields[13], fields[14], fields[15], now(), source.id);
       source = db.query("SELECT * FROM sources WHERE id=?").get(source.id);
     } else {
-      const info = db.query(`INSERT INTO sources(account_id,page_row_id,platform,input,account_name,videos_per_day,times,start_date,tz_offset_minutes,schedule_mode,fixed_hashtags,safe_mode,story_enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      const info = db.query(`INSERT INTO sources(account_id,page_row_id,platform,input,account_name,videos_per_day,times,start_date,tz_offset_minutes,schedule_mode,fixed_hashtags,safe_mode,story_enabled,source_type,category,custom_category,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'paused',?,?)`)
         .run(...fields, now(), now());
       source = db.query("SELECT * FROM sources WHERE id=?").get(Number(info.lastInsertRowid));
     }
     reslot(source);
-    if (["youtube","tiktok","instagram"].includes(platform)) scanSource(source).catch(() => {});
+    if (sourceType === "link" && ["youtube","tiktok","instagram"].includes(platform)) scanSource(source).catch(() => {});
     return json({ source, warning: tooClose ? "Safe Mode warning: two posting times are less than 2 hours apart on one Page. Space them out to stay safe with Facebook." : null,
-      note: "Scanning all short videos from this source now. Open Videos & queue to watch them come in. Long videos are skipped." });
+      note: sourceType === "upload" ? "My Videos is active for this Page. Your Source Link setup and videos stay saved. Upload videos, then tap Start Uploading." : "Scanning all short videos from this source now. Open See Source Videos to watch them come in. Long videos are skipped. Your My Videos stay saved." });
   }
   if (path === "/api/sources/status" && req.method === "POST") {
     const s = ownSource(account, body.id); if (!s) return fail("Source not found.", 404);
@@ -2453,7 +2581,8 @@ async function api(req, path) {
   if (path === "/api/sources/scan" && req.method === "POST") {
     const s = ownSource(account, body.id); if (!s) return fail("Source not found.", 404);
     if (scanningNow.has(s.id)) return json({ ok: true, message: "Scanning is already running. Videos appear below as they are found." });
-    const cached = db.query("SELECT COUNT(*) n FROM queue_items WHERE source_id=?").get(s.id).n;
+    if ((s.source_type || "link") !== "link") return fail("My Videos is active for this Page. Tap Source Link tab and save it before scanning a link.", 409);
+    const cached = db.query("SELECT COUNT(*) n FROM queue_items WHERE source_id=? AND COALESCE(kind,'link')='link' AND status IN ('waiting','failed','working')").get(s.id).n;
     if (cached && s.scan_status === "done" && s.scan_at && now() - s.scan_at < 6 * 3600000) {
       scanSource(s).catch(() => {});
       return json({ ok: true, cached, message: `${cached} short videos already here — showing them now. Checking for new videos in the background.` });
@@ -2466,12 +2595,13 @@ async function api(req, path) {
     const s = ownSource(account, url.searchParams.get("id")); if (!s) return fail("Source not found.", 404);
     return json({ status: s.scan_status, found: s.scan_found, added: s.scan_added,
       skippedLong: s.scan_skipped_long, error: s.scan_error, at: s.scan_at,
-      totalInQueue: db.query("SELECT COUNT(*) n FROM queue_items WHERE source_id=?").get(s.id).n });
+      totalInQueue: db.query("SELECT COUNT(*) n FROM queue_items WHERE source_id=? AND COALESCE(kind,'link')='link' AND status IN ('waiting','failed','working')").get(s.id).n });
   }
   if (path === "/api/queue/select-all" && req.method === "POST") {
     const s = ownSource(account, body.sourceId); if (!s) return fail("Source not found.", 404);
-    db.query("UPDATE queue_items SET selected=?, updated_at=? WHERE source_id=? AND status NOT IN ('posted','scheduled')")
-      .run(body.selected === false ? 0 : 1, now(), s.id);
+    const kind = body.kind === "my" ? "upload" : body.kind === "link" ? "link" : (s.source_type || "link");
+    db.query("UPDATE queue_items SET selected=?, updated_at=? WHERE source_id=? AND COALESCE(kind,'link')=? AND status IN ('waiting','failed','working')")
+      .run(body.selected === false ? 0 : 1, now(), s.id, kind);
     reslot(s);
     return json({ ok: true, message: body.selected === false ? "All videos unticked." : "All videos ticked." });
   }
@@ -2481,15 +2611,88 @@ async function api(req, path) {
     const q = String(url.searchParams.get("search") || "").trim();
     const per = Math.min(100, Math.max(10, Number(url.searchParams.get("per")) || 50));
     const page = Math.max(1, Number(url.searchParams.get("page")) || 1);
+    const kindParam = url.searchParams.get("kind");
+    const kind = kindParam === "my" ? "upload" : kindParam === "link" ? "link" : (s.source_type || "link");
     const visible = "status IN ('waiting','failed','working')";
-    const where = q ? `source_id=? AND ${visible} AND (title LIKE ? OR video_url LIKE ?)` : `source_id=? AND ${visible}`;
-    const args = q ? [s.id, `%${q}%`, `%${q}%`] : [s.id];
+    const where = q ? `source_id=? AND COALESCE(kind,'link')=? AND ${visible} AND (title LIKE ? OR video_url LIKE ? OR original_name LIKE ?)` : `source_id=? AND COALESCE(kind,'link')=? AND ${visible}`;
+    const args = q ? [s.id, kind, `%${q}%`, `%${q}%`, `%${q}%`] : [s.id, kind];
     const total = db.query(`SELECT COUNT(*) n FROM queue_items WHERE ${where}`).get(...args).n;
-    const items = db.query(`SELECT * FROM queue_items WHERE ${where} ORDER BY COALESCE(scheduled_at, 9999999999999), id LIMIT ? OFFSET ?`)
+    const order = kind === "upload" ? "priority DESC, sort_order, id" : "COALESCE(scheduled_at, 9999999999999), id";
+    const items = db.query(`SELECT * FROM queue_items WHERE ${where} ORDER BY ${order} LIMIT ? OFFSET ?`)
       .all(...args, per, (page - 1) * per)
-      .map((item) => { const post = postCaptionFor(item, s); return { ...item, postTitle: post.title, postHashtags: post.hashtags, postCaption: post.caption, captionEdited: post.edited }; });
+      .map((item) => { const post = postCaptionFor(item, s); const { file_name, thumb_name, file_hash, ...safe } = item;
+        return { ...safe, video_url: item.kind === "upload" ? "" : item.video_url, thumbUrl: thumb_name ? `/api/my-videos/thumb?id=${item.id}` : item.thumbnail_url,
+          postTitle: post.title, postHashtags: post.hashtags, postCaption: post.caption, captionEdited: post.edited, category: post.category || s.category }; });
     return json({ items, total, page, per, pages: Math.max(1, Math.ceil(total / per)),
       scan: { status: s.scan_status, found: s.scan_found, added: s.scan_added, skippedLong: s.scan_skipped_long, error: s.scan_error } });
+  }
+  if (path === "/api/my-videos/thumb") {
+    const url = new URL(req.url);
+    const item = db.query("SELECT q.* FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE q.id=? AND s.account_id=? AND q.kind='upload'").get(Number(url.searchParams.get("id")), account.id);
+    const full = item?.thumb_name ? uploadFilePath({ file_name: item.thumb_name }) : null;
+    if (!full || !existsSync(full)) return fail("Thumbnail not found.", 404);
+    return new Response(Bun.file(full), { headers: { "content-type": "image/jpeg", "cache-control": "private, max-age=3600" } });
+  }
+  if (path === "/api/my-videos/upload" && req.method === "POST") {
+    if (!sameOrigin()) return fail("Please upload from inside RozPage.", 403);
+    const blocked = work(); if (blocked) return blocked;
+    let form; try { form = await req.formData(); } catch { return fail("Upload did not arrive. Check internet and tap Upload again. Your saved videos are safe."); }
+    if (form.get("rights") !== "true") return fail("Please tick the box first: these are my own videos, or I have permission to post them.");
+    const page = ownPage(account, form.get("pageRowId")); if (!page) return fail("Choose one of your Pages first.", 404);
+    let source = db.query("SELECT * FROM sources WHERE account_id=? AND page_row_id=? ORDER BY id LIMIT 1").get(account.id, page.id);
+    const category = VIDEO_CATEGORIES.includes(form.get("category")) ? form.get("category") : (source?.category || "Funny");
+    const customCategory = String(form.get("customCategory") || source?.custom_category || "").trim().slice(0, 40);
+    if (!source) {
+      const info = db.query(`INSERT INTO sources(account_id,page_row_id,platform,input,videos_per_day,times,start_date,tz_offset_minutes,source_type,category,custom_category,status,created_at,updated_at)
+        VALUES(?,?,'myvideos','',1,'["19:00"]',?,300,'upload',?,?,?,?,?)`).run(account.id, page.id, new Date().toISOString().slice(0,10), category, customCategory, 'paused', now(), now());
+      source = db.query("SELECT * FROM sources WHERE id=?").get(Number(info.lastInsertRowid));
+    } else db.query("UPDATE sources SET category=?, custom_category=?, updated_at=? WHERE id=?").run(category, customCategory, now(), source.id);
+    source = db.query("SELECT * FROM sources WHERE id=?").get(source.id);
+    const files = form.getAll("videos").filter(f => f && typeof f.arrayBuffer === "function");
+    if (!files.length) return fail("Tap Choose videos and pick at least one video from your phone.");
+    if (files.length > 100) return fail("Please upload at most 100 videos at one time. Then upload the next batch.");
+    const limit = myVideoLimit(account); let used = myVideoUsed(account.id);
+    let added = 0, skipped = 0; const errors = [];
+    const exts = { ".mp4":"video/mp4", ".mov":"video/quicktime", ".m4v":"video/x-m4v", ".webm":"video/webm", ".mkv":"video/x-matroska" };
+    for (const file of files) {
+      const original = String(file.name || "video.mp4").split(/[\\/]/).pop().slice(0, 160);
+      const ext = extname(original).toLowerCase();
+      if (!exts[ext]) { skipped++; errors.push(`${original}: only MP4, MOV, M4V, WEBM or MKV video files are allowed.`); continue; }
+      if (!file.size) { skipped++; errors.push(`${original}: this file is empty.`); continue; }
+      if (file.size > MY_VIDEO_MAX_BYTES) { skipped++; errors.push(`${original}: too big. One video can be up to ${Math.round(MY_VIDEO_MAX_BYTES/1048576)} MB.`); continue; }
+      if (used >= limit) { skipped++; errors.push(`${original}: your plan saved-video limit is full (${used}/${limit}). Wait for videos to post, delete some, or upgrade.`); continue; }
+      const bytes = Buffer.from(await file.arrayBuffer());
+      const magicOk = ext === ".webm" || ext === ".mkv" ? bytes.subarray(0,4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3]))
+        : bytes.subarray(4,8).toString() === "ftyp";
+      if (!magicOk) { skipped++; errors.push(`${original}: this does not look like a real video file.`); continue; }
+      const hash = createHash("sha256").update(bytes).digest("hex");
+      const existing = db.query(`SELECT q.id,q.status FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id
+        WHERE s.account_id=? AND p.page_id=? AND q.file_hash=? AND q.status IN ('waiting','working','scheduled','failed','posted') LIMIT 1`).get(account.id, page.page_id, hash);
+      if (existing || ledgerExists(account.id, page.page_id, `file:${hash}`)) {
+        skipped++; errors.push(`${original}: already saved, scheduled or posted on this Page, so RozPage will not post it again.`); continue;
+      }
+      const rel = join(String(account.id), String(page.id), `${hash.slice(0,16)}-${randomBytes(8).toString("hex")}${ext}`);
+      const full = uploadFilePath({ file_name: rel });
+      mkdirSync(join(DATA_DIR, "my-videos", String(account.id), String(page.id)), { recursive: true });
+      await Bun.write(full, bytes);
+      let thumbName = null;
+      try {
+        const thumbRel = rel.replace(/\.[^.]+$/, ".jpg"); const thumbFull = uploadFilePath({ file_name: thumbRel });
+        const proc = Bun.spawn(["ffmpeg","-y","-ss","0.5","-i",full,"-frames:v","1","-vf","scale=320:-2",thumbFull], { stdout:"ignore", stderr:"ignore" });
+        const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 15000);
+        await proc.exited; clearTimeout(timer);
+        if (existsSync(thumbFull)) thumbName = thumbRel;
+      } catch {}
+      const maxSort = db.query("SELECT COALESCE(MAX(sort_order),0) m FROM queue_items WHERE source_id=? AND kind='upload'").get(source.id).m;
+      const info = db.query(`INSERT INTO queue_items(source_id,video_url,title,selected,kind,file_name,thumb_name,file_hash,file_size,mime_type,original_name,sort_order,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(source.id, `myvideo://${hash}`, original.replace(/\.[^.]+$/,""), 1, "upload", rel, thumbName, hash, bytes.length, exts[ext], original, maxSort + 1, now(), now());
+      added++; used++;
+    }
+    reslot(source);
+    const freshLimit = myVideoLimit(account);
+    return json({ ok: true, added, skipped, errors: errors.slice(0, 20), sourceId: source.id,
+      used: myVideoUsed(account.id), limit: freshLimit === Infinity ? null : freshLimit,
+      message: `${added} video(s) saved in My Videos.${skipped ? ` ${skipped} skipped.` : ""}` });
   }
   if (path === "/api/queue/add" && req.method === "POST") {
     const blocked = work(); if (blocked) return blocked;
@@ -2510,6 +2713,21 @@ async function api(req, path) {
   if (path === "/api/queue/update" && req.method === "POST") {
     const item = db.query("SELECT q.* FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE q.id=? AND s.account_id=?").get(Number(body.id), account.id);
     if (!item) return fail("Video not found.", 404);
+      if (body.delete === true) {
+      if (!["waiting","failed"].includes(item.status)) return fail("Only waiting or failed videos can be deleted. Scheduled/posted videos are already on Facebook.", 409);
+      deleteUploadFile(item); db.query("DELETE FROM queue_items WHERE id=?").run(item.id);
+      const src0 = db.query("SELECT * FROM sources WHERE id=?").get(item.source_id); if (src0) reslot(src0);
+      return json({ ok: true, message: "Video deleted from RozPage." });
+    }
+    if (body.move === "up" || body.move === "down") {
+      const rows = db.query("SELECT * FROM queue_items WHERE source_id=? AND COALESCE(kind,'link')=? AND status IN ('waiting','failed','working') ORDER BY priority DESC, sort_order, id").all(item.source_id, item.kind || "link");
+      const idx = rows.findIndex(r => r.id === item.id); const other = rows[idx + (body.move === "up" ? -1 : 1)];
+      if (other) { rows.forEach((r,i)=>db.query("UPDATE queue_items SET sort_order=?, priority=0, updated_at=? WHERE id=?").run(i+1, now(), r.id));
+        db.query("UPDATE queue_items SET sort_order=? WHERE id=?").run(idx + (body.move === "up" ? 0 : 2), item.id);
+        db.query("UPDATE queue_items SET sort_order=? WHERE id=?").run(idx + 1, other.id); }
+    }
+    if (typeof body.title === "string" && item.kind === "upload")
+      db.query("UPDATE queue_items SET title=?, original_name=?, caption='', caption_edited=0, updated_at=? WHERE id=?").run(body.title.trim().slice(0,160), body.title.trim().slice(0,160), now(), item.id);
     if (typeof body.selected === "boolean") db.query("UPDATE queue_items SET selected=?, updated_at=? WHERE id=?").run(body.selected ? 1 : 0, now(), item.id);
     if (typeof body.caption === "string") {
       const editedCaption = body.caption.trim().slice(0, 2000);
@@ -2543,8 +2761,8 @@ async function api(req, path) {
     const s = ownSource(account, body.sourceId); if (!s) return fail("Source not found.", 404);
     // One tap works on a small batch so the request never times out; the
     // 24/7 worker keeps going by itself after that.
-    const rows = db.query(`SELECT id, scheduled_at FROM queue_items WHERE source_id=? AND status='waiting' AND selected=1 AND scheduled_at IS NOT NULL
-      AND scheduled_at <= ? ORDER BY scheduled_at LIMIT 3`).all(s.id, s.schedule_mode === "facebook" ? now() + FB_SCHEDULE_WINDOW_MS : now());
+    const rows = db.query(`SELECT id, scheduled_at FROM queue_items WHERE source_id=? AND COALESCE(kind,'link')=? AND status='waiting' AND selected=1 AND scheduled_at IS NOT NULL
+      AND scheduled_at <= ? ORDER BY scheduled_at LIMIT 3`).all(s.id, s.source_type || "link", s.schedule_mode === "facebook" ? now() + FB_SCHEDULE_WINDOW_MS : now());
     if (s.cooldown_until && s.cooldown_until > now())
       return json({ ok: true, tried: 0, results: [], message: `Safe Mode cooldown until ${new Date(s.cooldown_until).toISOString()}. Facebook gave this Page a temporary posting limit, so RozPage will not post or schedule until then. Waiting videos are safe, not lost. Check Page Quality in Meta Business Suite.` });
     const results = [];
@@ -2595,7 +2813,8 @@ async function api(req, path) {
       if (!a) return fail("Customer not found.", 404);
       if (body.action === "block" || body.action === "unblock") {
         db.query("UPDATE accounts SET status=? WHERE id=?").run(body.action === "block" ? "blocked" : "active", a.id);
-        if (body.action === "block") db.query("UPDATE sessions SET revoked=1 WHERE account_id=?").run(a.id);
+        if (body.action === "block") { db.query("UPDATE sessions SET revoked=1 WHERE account_id=?").run(a.id);
+          db.query("UPDATE sources SET status='paused', updated_at=? WHERE account_id=?").run(now(), a.id); }
       } else if (body.action === "reset-code") {
         const code = String(100000 + (randomBytes(2).readUInt16BE(0) % 900000));
         db.query("UPDATE accounts SET reset_code_hash=?, reset_code_expires_at=? WHERE id=?").run(sha256(code), now() + 86400000, a.id);
@@ -2607,7 +2826,7 @@ async function api(req, path) {
         const base = Math.max(now(), row.expires_at || now());
         db.query("UPDATE license_keys SET status='active', expires_at=? WHERE id=?").run(row.duration_days ? base + (Number(body.days) || 30) * 86400000 : null, row.id);
       } else if (body.action === "delete") {
-        for (const s of db.query("SELECT id FROM sources WHERE account_id=?").all(a.id)) db.query("DELETE FROM queue_items WHERE source_id=?").run(s.id);
+        for (const s of db.query("SELECT id FROM sources WHERE account_id=?").all(a.id)) { for (const q of db.query("SELECT * FROM queue_items WHERE source_id=?").all(s.id)) deleteUploadFile(q); db.query("DELETE FROM queue_items WHERE source_id=?").run(s.id); }
         db.query("DELETE FROM sources WHERE account_id=?").run(a.id);
         db.query("DELETE FROM pages WHERE account_id=?").run(a.id);
         db.query("DELETE FROM fb_identities WHERE account_id=?").run(a.id);
