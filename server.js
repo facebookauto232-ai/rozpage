@@ -446,6 +446,20 @@ db.exec("CREATE INDEX IF NOT EXISTS idx_queue_retry ON queue_items(status,next_a
 db.exec("CREATE INDEX IF NOT EXISTS idx_queue_priority ON queue_items(source_id,priority,id);");
 addColumn("sources", "cooldown_until", "cooldown_until INTEGER");
 addColumn("sources", "last_graph_at", "last_graph_at INTEGER");
+// Page Story auto-posting (Hira 2026-12-22): same video also goes to the
+// Page Story when it publishes. Default ON for new and existing Pages.
+// Story state lives on the queue item so it is idempotent (one Story per
+// video), isolated from the main post, and never mass-posts old videos:
+// pre-existing posted items keep story_status='none'.
+addColumn("sources", "story_enabled", "story_enabled INTEGER NOT NULL DEFAULT 1");
+addColumn("queue_items", "story_status", "story_status TEXT NOT NULL DEFAULT 'none'");
+addColumn("queue_items", "story_id", "story_id TEXT");
+addColumn("queue_items", "story_error", "story_error TEXT");
+addColumn("queue_items", "story_attempts", "story_attempts INTEGER NOT NULL DEFAULT 0");
+addColumn("queue_items", "story_due_at", "story_due_at INTEGER");
+addColumn("queue_items", "story_next_attempt_at", "story_next_attempt_at INTEGER");
+addColumn("queue_items", "story_posted_at", "story_posted_at INTEGER");
+db.exec("CREATE INDEX IF NOT EXISTS idx_queue_story_due ON queue_items(story_status, story_due_at);");
 // Safe Mode pacing (2026-12-22 fix): Facebook gave Funny world a
 // "limit how often you can post" error after burst scheduling. Graph
 // publish/schedule calls are now paced per Page AND globally, serialized
@@ -458,6 +472,8 @@ const FB_SCHEDULE_GLOBAL_GAP_MS = envMs("ROZPAGE_FB_SCHEDULE_GLOBAL_GAP_MS", 600
 const FB_PUBLISH_GLOBAL_GAP_MS = envMs("ROZPAGE_FB_PUBLISH_GLOBAL_GAP_MS", 20000);
 const FB_COOLDOWN_MS = envMs("ROZPAGE_FB_COOLDOWN_MS", 12 * 3600000);
 const FB_GATE_MAX_WAIT_MS = envMs("ROZPAGE_FB_GATE_MAX_WAIT_MS", 150000);
+const FB_STORY_PAGE_GAP_MS = envMs("ROZPAGE_FB_STORY_PAGE_GAP_MS", 2 * 60000);
+const FB_STORY_GLOBAL_GAP_MS = envMs("ROZPAGE_FB_STORY_GLOBAL_GAP_MS", 20000);
 // Rolling schedule window (Hira 2026-12-22): schedule only about 2 weeks
 // ahead on Facebook, created slowly through the pacing gate; the worker
 // tops up as days pass. Never burst-create a long window at once.
@@ -471,8 +487,8 @@ let fbGateChain = Promise.resolve();
 // caller gets {paced:true,nextTryAt} and the video stays waiting.
 function withFbPublishSlot(sourceId, mode, fn) {
   const run = async () => {
-    const pageGap = mode === "schedule" ? FB_SCHEDULE_PAGE_GAP_MS : FB_PUBLISH_PAGE_GAP_MS;
-    const globalGap = mode === "schedule" ? FB_SCHEDULE_GLOBAL_GAP_MS : FB_PUBLISH_GLOBAL_GAP_MS;
+    const pageGap = mode === "schedule" ? FB_SCHEDULE_PAGE_GAP_MS : mode === "story" ? FB_STORY_PAGE_GAP_MS : FB_PUBLISH_PAGE_GAP_MS;
+    const globalGap = mode === "schedule" ? FB_SCHEDULE_GLOBAL_GAP_MS : mode === "story" ? FB_STORY_GLOBAL_GAP_MS : FB_PUBLISH_GLOBAL_GAP_MS;
     for (;;) {
       const src = db.query("SELECT last_graph_at, cooldown_until, status FROM sources WHERE id=?").get(sourceId);
       if (!src) throw new Error("The source for this video no longer exists.");
@@ -497,9 +513,19 @@ function withFbPublishSlot(sourceId, mode, fn) {
 // scheduled time has passed it has published. Flip scheduled -> posted so
 // counts tell the truth. Never invents a post: needs fb id + time passed.
 function reconcileScheduled() {
-  return db.query(`UPDATE queue_items SET status='posted', error=NULL, updated_at=scheduled_at
-    WHERE status='scheduled' AND fb_video_id IS NOT NULL AND fb_video_id<>'' AND scheduled_at IS NOT NULL AND scheduled_at<=?`)
-    .run(now() - 120000).changes;
+  const due = db.query(`SELECT q.id, q.scheduled_at, s.story_enabled FROM queue_items q JOIN sources s ON s.id=q.source_id
+    WHERE q.status='scheduled' AND q.fb_video_id IS NOT NULL AND q.fb_video_id<>'' AND q.scheduled_at IS NOT NULL AND q.scheduled_at<=?`)
+    .all(now() - 120000);
+  for (const r of due) {
+    // Stories cannot be scheduled on Facebook, so the Story is queued for
+    // the moment the scheduled post publishes. Only items transitioning
+    // now get a Story — old posted videos are never mass-storied.
+    db.query(`UPDATE queue_items SET status='posted', error=NULL, updated_at=scheduled_at,
+      story_status=CASE WHEN ? AND story_status='none' THEN 'waiting' ELSE story_status END,
+      story_due_at=CASE WHEN ? AND story_status='none' THEN scheduled_at ELSE story_due_at END
+      WHERE id=? AND status='scheduled'`).run(r.story_enabled ? 1 : 0, r.story_enabled ? 1 : 0, r.id);
+  }
+  return due.length;
 }
 // Heal pre-fix damage once: videos failed only because of Facebook's
 // temporary posting limit go back to waiting (not lost), and their Page
@@ -839,6 +865,139 @@ async function uploadToFacebook(page, item, source, scheduledAt) {
   return { fbVideoId: String(d.id), fbLink: `https://www.facebook.com/${d.id}`, scheduled: !!future, caption };
 }
 
+// --- Facebook Page Story (video_stories three-phase upload) -------------
+// start -> upload separate copy of the bytes to rupload upload_url ->
+// finish. Media used in a published post cannot be reused, so the source
+// video is downloaded again here. No native Story scheduling exists.
+async function probeStoryVideo(bytes, downloadDurationSec) {
+  let durationSec = Number(downloadDurationSec) || mp4DurationSec(bytes);
+  let width = null, height = null;
+  const dir = join(DATA_DIR, "downloads"); mkdirSync(dir, { recursive: true });
+  const tmp = join(dir, `story-probe-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`);
+  try {
+    writeFileSync(tmp, Buffer.from(bytes));
+    const proc = Bun.spawn(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-show_entries", "stream=codec_type,width,height", "-of", "json", tmp], { stdout: "pipe", stderr: "pipe" });
+    const out = await new Response(proc.stdout).text(); await proc.exited;
+    const probe = JSON.parse(out);
+    const v = (probe.streams || []).find((x) => x.codec_type === "video");
+    if (v) { width = Number(v.width) || null; height = Number(v.height) || null; }
+    if (Number(probe.format?.duration)) durationSec = Number(probe.format.duration);
+  } catch { /* ffprobe unavailable: duration fallback above still applies */ }
+  finally { try { unlinkSync(tmp); } catch {} }
+  return { durationSec, width, height };
+}
+function storySkipReason(bytes, probe) {
+  if (bytes.byteLength > 100 * 1024 * 1024) return "Story skipped: this video is over 100 MB, too big for a Facebook Story. The main post is not affected.";
+  if (probe.durationSec && probe.durationSec > 60) return `Story skipped: this video is ${Math.round(probe.durationSec)} seconds. Facebook Stories allow about 3-60 seconds. The main post is not affected.`;
+  if (probe.durationSec && probe.durationSec < 3) return "Story skipped: this video is under 3 seconds, too short for a Facebook Story. The main post is not affected.";
+  if (probe.width && probe.height) {
+    const ratio = probe.width / probe.height;
+    if (ratio < 0.45 || ratio > 0.70) return `Story skipped: this video is ${probe.width}x${probe.height}, not vertical 9:16 like a Facebook Story. The main post is not affected.`;
+  }
+  return null;
+}
+async function uploadStoryToFacebook(page, item, source) {
+  const token = decryptToken(page.token_enc);
+  const { bytes, durationSec } = await downloadVideo(item.video_url);
+  const probe = await probeStoryVideo(bytes, durationSec);
+  const skip = storySkipReason(bytes, probe);
+  if (skip) return { skippedStory: true, reason: skip };
+  const slot = await withFbPublishSlot(source.id, "story", async () => {
+    const startForm = new FormData();
+    startForm.append("upload_phase", "start");
+    startForm.append("access_token", token);
+    const started = await graphJson(`${GRAPH}/${encodeURIComponent(page.page_id)}/video_stories`, { method: "POST", body: startForm });
+    const videoId = started.video_id || started.id;
+    const uploadUrl = started.upload_url;
+    if (!videoId || !uploadUrl) throw new Error("Facebook did not start the Story upload. The main post is safe; retry the Story later.");
+    // The Page token may only go to Meta's rupload host (or the configured
+    // Graph base origin in tests) — never to an arbitrary returned URL.
+    const up = new URL(uploadUrl);
+    const graphOrigin = new URL(GRAPH).origin;
+    if (!(up.protocol === "https:" && up.hostname === "rupload.facebook.com") && up.origin !== graphOrigin)
+      throw new Error("Facebook returned an unexpected Story upload address, so RozPage stopped for safety. The main post is safe.");
+    const upRes = await fetch(uploadUrl, { method: "POST", signal: AbortSignal.timeout(180000),
+      headers: { authorization: `OAuth ${token}`, offset: "0", file_size: String(bytes.byteLength), "content-type": "video/mp4" },
+      body: bytes });
+    const upData = await upRes.json().catch(() => ({}));
+    if (!upRes.ok || upData.success === false || upData.error)
+      throw new Error(upData.error?.message ? `Facebook said: ${upData.error.message}` : `Story upload failed (HTTP ${upRes.status}). The main post is safe.`);
+    // Wait briefly for Meta to finish receiving/processing before finish.
+    const pollMs = envMs("ROZPAGE_STORY_POLL_MS", 5000);
+    for (let i = 0; i < 24; i++) {
+      let st = null;
+      try { st = await graphJson(`${GRAPH}/${encodeURIComponent(videoId)}?fields=status&access_token=${encodeURIComponent(token)}`); } catch { break; }
+      const phase = st?.status?.uploading_phase?.status;
+      const vstatus = st?.status?.video_status;
+      if (phase === "complete" || vstatus === "ready" || vstatus === "published") break;
+      if (phase === "error" || vstatus === "error") throw new Error("Facebook could not process this Story video. The main post is safe.");
+      if (!phase && !vstatus) break;
+      if (pollMs) await sleepMs(pollMs);
+    }
+    const finishForm = new FormData();
+    finishForm.append("upload_phase", "finish");
+    finishForm.append("video_id", String(videoId));
+    finishForm.append("access_token", token);
+    const finished = await graphJson(`${GRAPH}/${encodeURIComponent(page.page_id)}/video_stories`, { method: "POST", body: finishForm });
+    const storyId = finished.post_id || finished.id || videoId;
+    return { storyId: String(storyId) };
+  });
+  if (slot.paced) return { paced: true, reason: slot.reason, nextTryAt: slot.nextTryAt };
+  return slot.value;
+}
+// Publish one due Story. Fully isolated: any Story failure leaves the main
+// post untouched, never retry-loops, and respects Safe Mode cooldown.
+async function processStory(itemId) {
+  const item = db.query("SELECT * FROM queue_items WHERE id=?").get(itemId);
+  if (!item || item.status !== "posted" || item.story_status !== "waiting") return { skipped: true };
+  const source = db.query("SELECT * FROM sources WHERE id=?").get(item.source_id);
+  const page = source && db.query("SELECT * FROM pages WHERE id=?").get(source.page_row_id);
+  if (!source || !page) return { skipped: true };
+  if (!source.story_enabled) {
+    db.query("UPDATE queue_items SET story_status='off', story_error=NULL, updated_at=? WHERE id=? AND story_status='waiting'").run(now(), item.id);
+    return { skipped: true, reason: "story_off" };
+  }
+  if (page.connection_status === "disconnected" || source.status !== "running") return { skipped: true, reason: "paused" };
+  if (source.cooldown_until && source.cooldown_until > now()) return { skipped: true, reason: "cooldown", nextTryAt: source.cooldown_until };
+  const account = db.query("SELECT * FROM accounts WHERE id=?").get(source.account_id);
+  if (!account || account.status === "blocked" || licenseFor(account).status !== "active") return { skipped: true, reason: "license" };
+  // Claim atomically so two worker ticks can never post the Story twice.
+  const claim = db.query("UPDATE queue_items SET story_status='working', updated_at=? WHERE id=? AND story_status='waiting'").run(now(), item.id);
+  if (!claim.changes) return { skipped: true, reason: "already_claimed" };
+  try {
+    const r = await uploadStoryToFacebook(page, item, source);
+    if (r.paced) {
+      db.query("UPDATE queue_items SET story_status='waiting', story_next_attempt_at=?, updated_at=? WHERE id=?").run(r.nextTryAt, now(), item.id);
+      return { skipped: true, reason: r.reason, nextTryAt: r.nextTryAt };
+    }
+    if (r.skippedStory) {
+      db.query("UPDATE queue_items SET story_status='skipped', story_error=?, story_next_attempt_at=NULL, updated_at=? WHERE id=?").run(r.reason, now(), item.id);
+      logActivity(source.account_id, "story_skipped", `${page.label}: ${r.reason}`);
+      return { ok: true, storyStatus: "skipped", reason: r.reason };
+    }
+    db.query("UPDATE queue_items SET story_status='posted', story_id=?, story_error=NULL, story_attempts=0, story_next_attempt_at=NULL, story_posted_at=?, updated_at=? WHERE id=?")
+      .run(r.storyId, now(), now(), item.id);
+    logActivity(source.account_id, "story_posted", `${page.label}: Story posted for the same video.`);
+    return { ok: true, storyStatus: "posted", storyId: r.storyId };
+  } catch (e) {
+    const message = String(e.message || e).slice(0, 600);
+    if (isFbRateLimit(message)) {
+      const until = now() + FB_COOLDOWN_MS;
+      db.query("UPDATE queue_items SET story_status='waiting', story_error=?, story_next_attempt_at=?, updated_at=? WHERE id=?")
+        .run(`Story waiting: Facebook gave a temporary posting limit. RozPage retries the Story after the Safe Mode cooldown. The main post is safe.`, until, now(), item.id);
+      db.query("UPDATE sources SET status='paused', cooldown_until=?, problem_message=?, updated_at=? WHERE id=?")
+        .run(until, `Safe Mode cooldown until ${new Date(until).toISOString()}: Facebook gave a temporary posting limit ("limit how often you can post"). This Page is paused so Facebook does not restrict it more. Check Page Quality in Meta Business Suite. RozPage resumes this Page by itself after the cooldown; waiting videos are safe, not lost.`, now(), source.id);
+      return { ok: false, rateLimited: true, cooldownUntil: until, error: message };
+    }
+    const attempts = (item.story_attempts || 0) + 1;
+    const retryAt = (!isFbRestriction(message) && attempts < 3) ? now() + [3600000, 14400000, 43200000][attempts - 1] : null;
+    db.query("UPDATE queue_items SET story_status='failed', story_error=?, story_attempts=?, story_next_attempt_at=?, updated_at=? WHERE id=?")
+      .run(`Story failed: ${message} The main post is safe.`, attempts, retryAt, now(), item.id);
+    logActivity(source.account_id, "story_failed", `${page.label}: Story failed. ${message} Main post is safe.`);
+    return { ok: false, storyStatus: "failed", error: message };
+  }
+}
+
 async function processItem(itemId, mode) {
   const item = db.query("SELECT * FROM queue_items WHERE id=?").get(itemId);
   if (!item || ["posted", "scheduled"].includes(item.status)) return { skipped: true };
@@ -859,8 +1018,12 @@ async function processItem(itemId, mode) {
       db.query("UPDATE queue_items SET status='waiting', next_attempt_at=?, updated_at=? WHERE id=?").run(r.nextTryAt, now(), item.id);
       return { skipped: true, reason: r.reason, nextTryAt: r.nextTryAt };
     }
-    db.query("UPDATE queue_items SET status=?, fb_video_id=?, fb_link=?, caption=?, error=NULL, attempts=0, next_attempt_at=NULL, updated_at=? WHERE id=?")
-      .run(r.scheduled ? "scheduled" : "posted", r.fbVideoId, r.fbLink, r.caption, now(), item.id);
+    const storyOn = source.story_enabled && item.story_status === "none";
+    db.query(`UPDATE queue_items SET status=?, fb_video_id=?, fb_link=?, caption=?, error=NULL, attempts=0, next_attempt_at=NULL,
+      story_status=CASE WHEN ? THEN 'waiting' ELSE story_status END,
+      story_due_at=CASE WHEN ? THEN ? ELSE story_due_at END, updated_at=? WHERE id=?`)
+      .run(r.scheduled ? "scheduled" : "posted", r.fbVideoId, r.fbLink, r.caption,
+        storyOn ? 1 : 0, storyOn ? 1 : 0, r.scheduled ? when : now(), now(), item.id);
     logActivity(source.account_id, r.scheduled ? "scheduled" : "posted", `${page.label}: video ${r.scheduled ? "scheduled on Facebook" : "posted"} (${r.fbLink})`);
     return { ok: true, status: r.scheduled ? "scheduled" : "posted", fbLink: r.fbLink };
   } catch (e) {
@@ -1058,6 +1221,9 @@ async function workerTick() {
       WHERE status='paused' AND cooldown_until IS NOT NULL AND cooldown_until<=?
       AND problem_message LIKE 'Safe Mode cooldown until%'`).run(now(), now());
     const stuck=db.query("UPDATE queue_items SET status='waiting' WHERE status='working' AND updated_at < ?").run(now() - 15 * 60000);
+    db.query("UPDATE queue_items SET story_status='waiting' WHERE story_status='working' AND updated_at < ?").run(now() - 15 * 60000);
+    db.query(`UPDATE queue_items SET story_status='waiting', story_next_attempt_at=NULL, updated_at=?
+      WHERE story_status='failed' AND story_next_attempt_at IS NOT NULL AND story_next_attempt_at<=? AND story_attempts<3`).run(now(), now());
     if(stuck.changes) console.log(`Worker recovered ${stuck.changes} stuck item(s).`);
     const retry=db.query(`UPDATE queue_items SET status='waiting', error=NULL, next_attempt_at=NULL, updated_at=?
       WHERE status='failed' AND next_attempt_at IS NOT NULL AND next_attempt_at<=? AND attempts<3`).run(now(),now());
@@ -1077,6 +1243,16 @@ async function workerTick() {
       AND q.scheduled_at > ? AND q.scheduled_at <= ? ORDER BY q.scheduled_at LIMIT 4`)
       .all(now(), now() + 10 * 60000, now() + FB_SCHEDULE_WINDOW_MS);
     for (const r of ahead) { const res = await processItem(r.id, "schedule"); if (res.rateLimited) break; }
+    // Due Stories (main post already published): paced, one batch small,
+    // stop immediately on a Facebook limit. Story failure never touches
+    // the main post.
+    const stories = db.query(`SELECT q.id FROM queue_items q JOIN sources s ON s.id=q.source_id
+      WHERE q.status='posted' AND q.story_status='waiting' AND s.story_enabled=1 AND s.status='running'
+      AND (q.story_due_at IS NULL OR q.story_due_at<=?)
+      AND (q.story_next_attempt_at IS NULL OR q.story_next_attempt_at<=?)
+      AND (s.cooldown_until IS NULL OR s.cooldown_until<=?)
+      ORDER BY COALESCE(q.story_due_at,0), q.id LIMIT 2`).all(now(), now(), now());
+    for (const r of stories) { const res = await processStory(r.id); if (res.rateLimited) break; }
   } catch (e) { console.error("Worker error:", e); }
   workerRunning = false;
 }
@@ -2040,6 +2216,7 @@ async function api(req, path) {
       ...s, times: JSON.parse(s.times || "[]"),
       counts: Object.fromEntries(db.query("SELECT status, COUNT(*) n FROM queue_items WHERE source_id=? GROUP BY status").all(s.id).map((r) => [r.status, r.n])),
       scheduledUntil: db.query("SELECT MAX(scheduled_at) t FROM queue_items WHERE source_id=? AND status='scheduled'").get(s.id)?.t ?? null,
+      storyCounts: Object.fromEntries(db.query("SELECT story_status, COUNT(*) n FROM queue_items WHERE source_id=? GROUP BY story_status").all(s.id).map((r) => [r.story_status, r.n])),
       scheduleWindowDays: 14,
       nextAt: db.query(`SELECT COALESCE(
         (SELECT MIN(scheduled_at) FROM queue_items WHERE source_id=? AND status IN ('waiting','scheduled') AND scheduled_at>?),
@@ -2180,14 +2357,14 @@ async function api(req, path) {
     const fields = [account.id, page.id, platform, input.slice(0, 500), String(body.accountName || "").slice(0, 120), perDay, JSON.stringify(times),
       /^\d{4}-\d{2}-\d{2}$/.test(body.startDate || "") ? body.startDate : new Date().toISOString().slice(0, 10),
       Math.max(-720, Math.min(840, Number(body.tzOffsetMinutes ?? 300))), body.scheduleMode === "daily" ? "daily" : "facebook",
-      String(body.fixedHashtags || "").slice(0, 300), body.safeMode === false ? 0 : 1];
+      String(body.fixedHashtags || "").slice(0, 300), body.safeMode === false ? 0 : 1, body.storyEnabled === false ? 0 : 1];
     let source = body.id ? ownSource(account, body.id) : null;
     if (source) {
-      db.query(`UPDATE sources SET page_row_id=?, platform=?, input=?, account_name=?, videos_per_day=?, times=?, start_date=?, tz_offset_minutes=?, schedule_mode=?, fixed_hashtags=?, safe_mode=?, updated_at=? WHERE id=?`)
-        .run(fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7], fields[8], fields[9], fields[10], fields[11], now(), source.id);
+      db.query(`UPDATE sources SET page_row_id=?, platform=?, input=?, account_name=?, videos_per_day=?, times=?, start_date=?, tz_offset_minutes=?, schedule_mode=?, fixed_hashtags=?, safe_mode=?, story_enabled=?, updated_at=? WHERE id=?`)
+        .run(fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7], fields[8], fields[9], fields[10], fields[11], fields[12], now(), source.id);
       source = db.query("SELECT * FROM sources WHERE id=?").get(source.id);
     } else {
-      const info = db.query(`INSERT INTO sources(account_id,page_row_id,platform,input,account_name,videos_per_day,times,start_date,tz_offset_minutes,schedule_mode,fixed_hashtags,safe_mode,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      const info = db.query(`INSERT INTO sources(account_id,page_row_id,platform,input,account_name,videos_per_day,times,start_date,tz_offset_minutes,schedule_mode,fixed_hashtags,safe_mode,story_enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(...fields, now(), now());
       source = db.query("SELECT * FROM sources WHERE id=?").get(Number(info.lastInsertRowid));
     }
@@ -2273,6 +2450,15 @@ async function api(req, path) {
       if (srcRow?.cooldown_until && srcRow.cooldown_until > now())
         return fail(`Safe Mode cooldown until ${new Date(srcRow.cooldown_until).toISOString()}. Facebook gave this Page a temporary posting limit, so retry waits. The video is not lost.`, 409);
       db.query("UPDATE queue_items SET status='waiting', error=NULL, attempts=0, next_attempt_at=NULL, updated_at=? WHERE id=?").run(now(), item.id);
+    }
+    if (body.storyRetry && ["failed", "skipped"].includes(item.story_status) && item.status === "posted") {
+      const srcRow = db.query("SELECT cooldown_until, story_enabled FROM sources WHERE id=?").get(item.source_id);
+      if (srcRow?.cooldown_until && srcRow.cooldown_until > now())
+        return fail(`Safe Mode cooldown until ${new Date(srcRow.cooldown_until).toISOString()}. Facebook gave this Page a temporary posting limit, so the Story retry waits. The main post is safe.`, 409);
+      if (!srcRow?.story_enabled) return fail("Story is OFF for this Page. Turn on Also post to Story and save first.", 409);
+      db.query("UPDATE queue_items SET story_status='waiting', story_error=NULL, story_attempts=0, story_due_at=?, story_next_attempt_at=NULL, updated_at=? WHERE id=?").run(now(), now(), item.id);
+      const story = await processStory(item.id);
+      return json({ ok: true, story });
     }
     const s = db.query("SELECT * FROM sources WHERE id=?").get(item.source_id);
     if (s) reslot(s);
