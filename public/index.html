@@ -22,12 +22,15 @@ label{display:block;font-weight:700;margin:10px 0 4px}
 input,select,textarea{width:100%;padding:12px;border:1px solid var(--border);border-radius:12px;font-size:16px;background:var(--surface);color:var(--text)}
 input[type=checkbox]{width:24px;height:24px;vertical-align:middle}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.grow{flex:1}
+button,.btn{overflow-wrap:normal;word-break:normal;line-height:1.25}
+.row>button.grow,.row>.btn.grow{flex:1 1 160px;min-width:min(160px,100%)}
+@media(max-width:560px){.row>button.grow,.row>.btn.grow{flex:1 1 calc(50% - 4px);min-width:min(150px,100%);padding:12px 8px}}
 .plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
 .plan{background:var(--alt);border-radius:14px;padding:14px}.price{font-size:24px;font-weight:900}
 .pill{display:inline-block;background:var(--alt);border-radius:999px;padding:3px 10px;font-size:13px;font-weight:800}
 small{color:var(--dim)}pre{white-space:pre-wrap;background:var(--alt);padding:10px;border-radius:10px;overflow:auto}
 .tab.on{background:var(--accent);color:#fff}.note{background:var(--alt);border-radius:12px;padding:12px}
-.item{border-top:1px solid var(--border);padding:10px 0;word-break:break-word}
+.item{border-top:1px solid var(--border);padding:10px 0;overflow-wrap:break-word}
 .black{background:#111;color:#fff}.avatar{width:52px;height:52px;border-radius:50%;object-fit:cover;background:var(--alt)}
 </style>
 </head>
@@ -184,7 +187,7 @@ async function appView(){
   </div>
 
   <div class="card"><h2>Step 2 — Your Pages, sources &amp; times</h2>
-  <div class="row">${[["all","All Pages",w.fbCounts.total],["running","Running",w.fbCounts.running],["paused","Paused",w.fbCounts.paused],["problem","Problem",w.fbCounts.problem],[["disconnected","Disconnected",w.pages.filter(p=>p.connectionStatus==="disconnected").length],["nosource","No source",w.pages.filter(p=>!fbSourceOf(w,p.id)).length],["lowqueue","Low queue",w.pages.filter(p=>{const x=fbSourceOf(w,p.id);return x&&((x.counts.waiting||0)+(x.counts.scheduled||0))<7}).length]]].map(([k,l,n])=>`<button class="tab ${FB_FILTER===k?"on":""}" onclick="FB_FILTER='${k}';FB_PAGE=1;render()">${l} (${n})</button>`).join("")}</div>
+  <div class="row">${[["all","All Pages",w.fbCounts.total],["running","Running",w.fbCounts.running],["paused","Paused",w.fbCounts.paused],["problem","Problem",w.fbCounts.problem],["disconnected","Disconnected",w.pages.filter(p=>p.connectionStatus==="disconnected").length],["nosource","No source",w.pages.filter(p=>!fbSourceOf(w,p.id)).length],["lowqueue","Low queue",w.pages.filter(p=>{const x=fbSourceOf(w,p.id);return x&&((x.counts.waiting||0)+(x.counts.scheduled||0))<7}).length]].map(([k,l,n])=>`<button class="tab ${FB_FILTER===k?"on":""}" onclick="FB_FILTER='${k}';FB_PAGE=1;render()">${l} (${n})</button>`).join("")}</div>
   <p class="dim">Waiting ${w.fbCounts.waiting} · Scheduled ${w.fbCounts.scheduled} · Posted ${w.fbCounts.posted} · Failed ${w.fbCounts.failed} videos</p>
   <input placeholder="Search Page name or Page ID…" value="${esc(FB_SEARCH)}" oninput="FB_SEARCH=this.value;FB_PAGE=1;render()">
   <details class="note"><summary><strong>Fast setup for many Pages</strong> — tap to open</summary>
@@ -233,6 +236,7 @@ function fbPageCard(w,p){
   <span class="${p.last_test_status==="connected"?"good":p.last_test_status==="failed"?"bad":"warn"}">${esc(p.last_test_message||"Not tested yet")}</span>
   ${src?`<br><small>Waiting ${src.counts.waiting||0} · Scheduled ${src.counts.scheduled||0} · Posted ${src.counts.posted||0} · Failed ${src.counts.failed||0}${src.nextAt?` · Next ${when(src.nextAt)}`:""}</small>
   ${src.problem_message?`<p class="bad">${esc(src.problem_message)}</p>`:""}
+  ${src.cooldown_until&&src.cooldown_until>Date.now()?`<p class="warn">Safe Mode cooldown — do not resume before ${when(src.cooldown_until)}. Waiting videos are safe, not lost.</p>`:""}
   ${src.scan_status==="scanning"?`<br><span class="warn">Scanning… ${src.scan_found||0} short videos found so far</span>`
     :src.scan_status==="done"?`<br><span class="good">Scan done: ${src.scan_found||0} short videos found${src.scan_skipped_long?`, ${src.scan_skipped_long} long skipped`:""}</span>`
     :src.scan_error?`<br><span class="bad">${esc(src.scan_error)}</span>`:""}`:""}
@@ -246,14 +250,19 @@ function fbPageCard(w,p){
   <div id="src-times-${p.id}">${times.slice(0,perDay).map((t,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="src-time-${p.id}" value="${esc(t)}">`).join("")}</div>
   <label>Fixed hashtags (auto title + hashtags)</label>
   <input id="src-tags-${p.id}" placeholder="#motivation #pakistan" value="${esc(src?src.fixed_hashtags:"")}">
-  <div class="row"><button class="primary grow" onclick="savePageSource(${p.id},${src?src.id:"null"})">Save source &amp; plan</button>
-  ${src?`<button class="grow" onclick="sourceStatus(${src.id},'${src.status==="paused"?"running":"paused"}')">${src.status==="paused"?"Start":"Pause"}</button>
+  <button class="primary wide" onclick="savePageSource(${p.id},${src?src.id:"null"})">Save source &amp; plan</button>
+  ${src?`<button class="${src.status==="paused"?"green":""} wide" style="font-size:18px" onclick="sourceStatus(${src.id},'${src.status==="paused"?"running":"paused"}')">${src.status==="paused"?"▶ Start Uploading":"⏸ Pause Uploading"}</button>
+  <button class="wide" onclick="openQueue(${src.id})">See Source Videos (${(src.counts.waiting||0)+(src.counts.scheduled||0)+(src.counts.posted||0)+(src.counts.failed||0)})</button>
+  <details><summary><strong>More actions</strong></summary><div class="row">
   <button class="grow" onclick="runNow(${src.id})">Post / schedule next now</button>
-  <button class="grow" onclick="openQueue(${src.id})">See Source Videos (${(src.counts.waiting||0)+(src.counts.scheduled||0)+(src.counts.posted||0)+(src.counts.failed||0)})</button>
-  <button class="grow" onclick="scanSourceUi(${src.id})">🔎 Scan all short videos</button>`:""}
+  <button class="grow" onclick="scanSourceUi(${src.id})">Scan all short videos</button>
   <button class="grow" onclick="testPage(${p.id})">Test connection</button>
   <button class="grow" onclick="pageInsights(${p.id})">Page insights</button>
-  <button class="danger grow" onclick="deletePage(${p.id})">Remove Page</button></div></div>`;
+  <button class="danger grow" onclick="deletePage(${p.id})">Remove Page</button></div></details>`
+  :`<details><summary><strong>More actions</strong></summary><div class="row">
+  <button class="grow" onclick="testPage(${p.id})">Test connection</button>
+  <button class="grow" onclick="pageInsights(${p.id})">Page insights</button>
+  <button class="danger grow" onclick="deletePage(${p.id})">Remove Page</button></div></details>`}</div>`;
 }
 function fbPagesHtml(w){
   const list=fbFiltered(w), per=20, pages=Math.max(1,Math.ceil(list.length/per));
@@ -336,7 +345,7 @@ async function connectSelected(){
 async function clearPending(){await api("/api/facebook/pending/clear",{});FLASH="Cancelled. No Page was added. Tap Connect Facebook when you are ready.";render()}
 async function testPage(id){const d=await api("/api/pages/test",{id});FLASH=d.message;render()}
 async function deletePage(id){if(confirm("Delete this Page, its source and queue? Videos already on Facebook stay on Facebook.")){await api("/api/pages/delete",{id});QUEUE_SOURCE=null;render()}}
-async function sourceStatus(id,status){await api("/api/sources/status",{id,status});render()}
+async function sourceStatus(id,status){try{await api("/api/sources/status",{id,status})}catch(e){FLASH=e.message}render()}
 async function runNow(id){FLASH="Working… downloading and uploading can take a minute.";try{const d=await api("/api/queue/run",{sourceId:id});FLASH=d.message+(d.results?.length?" "+d.results.map(r=>r.ok?r.status+" ✓":("failed: "+(r.error||""))).join(" · "):"")}catch(e){FLASH=e.message}QUEUE_SOURCE=id;render()}
 let Q_PAGE=1,Q_SEARCH="";
 async function scanSourceUi(id){try{const d=await api("/api/sources/scan",{id});FLASH=d.message;openQueue(id,true);
@@ -387,7 +396,7 @@ async function pageInsights(id){
 
 async function addVideos(id){try{const d=await api("/api/queue/add",{sourceId:id,links:$("#q-links").value,rights:$("#q-rights").checked});FLASH=d.message;render()}catch(e){$("#q-err").innerHTML=errBox(e)}}
 async function toggleVideo(id,selected){await api("/api/queue/update",{id,selected});render()}
-async function retryVideo(id){await api("/api/queue/update",{id,retry:true});render()}
+async function retryVideo(id){try{await api("/api/queue/update",{id,retry:true})}catch(e){FLASH=e.message}render()}
 async function saveCaption(id){await api("/api/queue/update",{id,caption:$("#cap-"+id).value});FLASH="Caption saved. Automatic captions will not overwrite it.";render()}
 
 let ADMIN_TAB="dashboard";
