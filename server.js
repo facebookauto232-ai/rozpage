@@ -460,6 +460,47 @@ addColumn("queue_items", "story_due_at", "story_due_at INTEGER");
 addColumn("queue_items", "story_next_attempt_at", "story_next_attempt_at INTEGER");
 addColumn("queue_items", "story_posted_at", "story_posted_at INTEGER");
 db.exec("CREATE INDEX IF NOT EXISTS idx_queue_story_due ON queue_items(story_status, story_due_at);");
+// Hidden per-Page fingerprint ledger: survives queue-row deletion/hiding and
+// source replacement, so one video can never post twice on the same Page.
+db.exec(`CREATE TABLE IF NOT EXISTS page_video_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+  page_id TEXT NOT NULL, fingerprint TEXT NOT NULL, queue_item_id INTEGER,
+  fb_video_id TEXT, status TEXT NOT NULL DEFAULT 'claimed',
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  UNIQUE(account_id, page_id, fingerprint))`);
+function videoFingerprint(rawUrl) {
+  const raw = String(rawUrl || "").trim();
+  try {
+    const u = new URL(raw); const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    const path = u.pathname.replace(/\/+$/, "");
+    let m;
+    if ((host === "youtube.com" || host.endsWith(".youtube.com")) && (m = path.match(/\/(?:shorts|embed|live)\/([\w-]{6,})/))) return `youtube:${m[1]}`;
+    if (host === "youtu.be" && (m = path.match(/^\/([\w-]{6,})/))) return `youtube:${m[1]}`;
+    if (host.includes("youtube") && u.searchParams.get("v")) return `youtube:${u.searchParams.get("v")}`;
+    if (host.includes("tiktok.com") && (m = path.match(/\/video\/(\d+)/))) return `tiktok:${m[1]}`;
+    if (host.includes("instagram.com") && (m = path.match(/\/(?:reel|reels|p)\/([\w-]+)/))) return `instagram:${m[1]}`;
+    const keep = [...u.searchParams.entries()].filter(([k]) => !/^(utm_|fbclid|gclid|igsh|si$|feature$|_r$|_t$|is_from_webapp|sender_device)/.test(k)).sort();
+    return `url:${host}${path}${keep.length ? "?" + new URLSearchParams(keep) : ""}`;
+  } catch { return `url:${raw.toLowerCase()}`; }
+}
+function ledgerExists(accountId, pageId, fingerprint, exceptItemId = null) {
+  const r = db.query("SELECT * FROM page_video_ledger WHERE account_id=? AND page_id=? AND fingerprint=?").get(accountId, String(pageId), fingerprint);
+  return r && r.queue_item_id !== exceptItemId ? r : null;
+}
+function queueDuplicateOnPage(accountId, pageId, fingerprint, exceptItemId = null) {
+  if (ledgerExists(accountId, pageId, fingerprint, exceptItemId)) return true;
+  const rows = db.query(`SELECT q.id,q.video_url FROM queue_items q JOIN sources s ON s.id=q.source_id
+    JOIN pages p ON p.id=s.page_row_id WHERE s.account_id=? AND p.page_id=? AND q.status IN ('waiting','working','scheduled','posted')`).all(accountId, String(pageId));
+  return rows.some((r) => r.id !== exceptItemId && videoFingerprint(r.video_url) === fingerprint);
+}
+function backfillVideoLedger() {
+  const rows = db.query(`SELECT q.id,q.video_url,q.fb_video_id,q.status,s.account_id,p.page_id
+    FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id
+    WHERE q.status IN ('scheduled','posted')`).all();
+  for (const r of rows) db.query(`INSERT OR IGNORE INTO page_video_ledger(account_id,page_id,fingerprint,queue_item_id,fb_video_id,status,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?)`).run(r.account_id, String(r.page_id), videoFingerprint(r.video_url), r.id, r.fb_video_id, r.status, now(), now());
+}
+backfillVideoLedger();
 // Safe Mode pacing (2026-12-22 fix): Facebook gave Funny world a
 // "limit how often you can post" error after burst scheduling. Graph
 // publish/schedule calls are now paced per Page AND globally, serialized
@@ -782,11 +823,15 @@ async function scanSource(source) {
     const onPage = async (items, found, skipped) => { skippedSoFar = skipped || 0;
       foundSoFar = found;
       for (const it of items) {
+        const pg = db.query("SELECT page_id FROM pages WHERE id=?").get(source.page_row_id);
+        if (pg && queueDuplicateOnPage(source.account_id, pg.page_id, videoFingerprint(it.url))) { /* already on this Page: never add twice */ }
+        else {
         const r = db.query("INSERT OR IGNORE INTO queue_items(source_id,video_url,title,caption,thumbnail_url,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
           .run(source.id, it.url.slice(0, 800), it.title.slice(0, 300), it.title.slice(0, 300), String(it.thumb || "").slice(0, 800), now(), now());
         if (r.changes) added++;
         else db.query("UPDATE queue_items SET title=CASE WHEN title='' THEN ? ELSE title END, thumbnail_url=CASE WHEN thumbnail_url IS NULL OR thumbnail_url='' THEN ? ELSE thumbnail_url END WHERE source_id=? AND video_url=?")
           .run(it.title.slice(0, 300), String(it.thumb || "").slice(0, 800), source.id, it.url.slice(0, 800));
+        }
       }
       upd("scanning", found, added, skippedSoFar, null);
     };
@@ -981,6 +1026,10 @@ async function processStory(itemId) {
     return { ok: true, storyStatus: "posted", storyId: r.storyId };
   } catch (e) {
     const message = String(e.message || e).slice(0, 600);
+    const definiteNoPost = /download failed|resolver returned|over 300 MB|Facebook said:|Facebook returned HTTP|posting limit|limit how often/i.test(message);
+    if (definiteNoPost) releaseLedger();
+    else db.query("UPDATE page_video_ledger SET status='uncertain', updated_at=? WHERE account_id=? AND page_id=? AND fingerprint=?")
+      .run(now(), source.account_id, String(page.page_id), fingerprint);
     if (isFbRateLimit(message)) {
       const until = now() + FB_COOLDOWN_MS;
       db.query("UPDATE queue_items SET story_status='waiting', story_error=?, story_next_attempt_at=?, updated_at=? WHERE id=?")
@@ -1000,7 +1049,7 @@ async function processStory(itemId) {
 
 async function processItem(itemId, mode) {
   const item = db.query("SELECT * FROM queue_items WHERE id=?").get(itemId);
-  if (!item || ["posted", "scheduled"].includes(item.status)) return { skipped: true };
+  if (!item || ["posted", "scheduled", "duplicate"].includes(item.status) || item.fb_video_id) return { skipped: true };
   const source = db.query("SELECT * FROM sources WHERE id=?").get(item.source_id);
   const page = source && db.query("SELECT * FROM pages WHERE id=?").get(source.page_row_id);
   if (!source || !page) throw new Error("The source or Page for this video no longer exists.");
@@ -1010,11 +1059,24 @@ async function processItem(itemId, mode) {
     return { skipped: true, reason: "cooldown", nextTryAt: source.cooldown_until };
   const account = db.query("SELECT * FROM accounts WHERE id=?").get(source.account_id);
   if (!account || account.status === "blocked" || licenseFor(account).status !== "active") return { skipped: true, reason: "license" };
-  db.query("UPDATE queue_items SET status='working', updated_at=? WHERE id=?").run(now(), item.id);
+  const claim = db.query("UPDATE queue_items SET status='working', updated_at=? WHERE id=? AND status IN ('waiting','failed') AND (fb_video_id IS NULL OR fb_video_id='')").run(now(), item.id);
+  if (!claim.changes) return { skipped: true, reason: "already_claimed" };
+  const fingerprint = videoFingerprint(item.video_url);
+  const prior = ledgerExists(source.account_id, page.page_id, fingerprint, item.id);
+  if (prior) {
+    db.query("UPDATE queue_items SET status='duplicate', selected=0, error=?, updated_at=? WHERE id=?").run("Already posted or scheduled on this Page, so RozPage will not post it again.", now(), item.id);
+    return { skipped: true, reason: "duplicate_on_page" };
+  }
+  db.query(`INSERT INTO page_video_ledger(account_id,page_id,fingerprint,queue_item_id,status,created_at,updated_at) VALUES(?,?,?,?, 'claimed',?,?)
+    ON CONFLICT(account_id,page_id,fingerprint) DO UPDATE SET queue_item_id=excluded.queue_item_id,status='claimed',updated_at=excluded.updated_at`)
+    .run(source.account_id, String(page.page_id), fingerprint, item.id, now(), now());
+  const releaseLedger = () => db.query("DELETE FROM page_video_ledger WHERE account_id=? AND page_id=? AND fingerprint=? AND queue_item_id=? AND status='claimed'")
+    .run(source.account_id, String(page.page_id), fingerprint, item.id);
   try {
     const when = mode === "schedule" ? item.scheduled_at : null;
     const r = await uploadToFacebook(page, item, source, when);
     if (r.paced) { // pacing/cooldown: stay waiting, never fake, never fail
+      releaseLedger();
       db.query("UPDATE queue_items SET status='waiting', next_attempt_at=?, updated_at=? WHERE id=?").run(r.nextTryAt, now(), item.id);
       return { skipped: true, reason: r.reason, nextTryAt: r.nextTryAt };
     }
@@ -1024,10 +1086,16 @@ async function processItem(itemId, mode) {
       story_due_at=CASE WHEN ? THEN ? ELSE story_due_at END, updated_at=? WHERE id=?`)
       .run(r.scheduled ? "scheduled" : "posted", r.fbVideoId, r.fbLink, r.caption,
         storyOn ? 1 : 0, storyOn ? 1 : 0, r.scheduled ? when : now(), now(), item.id);
+    db.query("UPDATE page_video_ledger SET status=?, fb_video_id=?, updated_at=? WHERE account_id=? AND page_id=? AND fingerprint=?")
+      .run(r.scheduled ? "scheduled" : "posted", r.fbVideoId, now(), source.account_id, String(page.page_id), fingerprint);
     logActivity(source.account_id, r.scheduled ? "scheduled" : "posted", `${page.label}: video ${r.scheduled ? "scheduled on Facebook" : "posted"} (${r.fbLink})`);
     return { ok: true, status: r.scheduled ? "scheduled" : "posted", fbLink: r.fbLink };
   } catch (e) {
     const message = String(e.message || e).slice(0, 600);
+    const definiteNoPost = /download failed|resolver returned|over 300 MB|Facebook said:|Facebook returned HTTP|posting limit|limit how often/i.test(message);
+    if (definiteNoPost) releaseLedger();
+    else db.query("UPDATE page_video_ledger SET status='uncertain', updated_at=? WHERE account_id=? AND page_id=? AND fingerprint=?")
+      .run(now(), source.account_id, String(page.page_id), fingerprint);
     if (isFbRateLimit(message)) {
       // Temporary Facebook posting limit: video returns to waiting (not
       // failed, not lost), only this Page pauses with a clear cooldown,
@@ -1041,7 +1109,7 @@ async function processItem(itemId, mode) {
       return { ok: false, rateLimited: true, cooldownUntil: until, error: message };
     }
     const attempts=(item.attempts||0)+1;
-    const retryAt=(!isFbRestriction(message)&&attempts<3)?now()+[3600000,14400000,43200000][attempts-1]:null;
+    const retryAt=(definiteNoPost&&!isFbRestriction(message)&&attempts<3)?now()+[3600000,14400000,43200000][attempts-1]:null;
     db.query("UPDATE queue_items SET status='failed', error=?, attempts=?, next_attempt_at=?, updated_at=? WHERE id=?").run(message, attempts, retryAt, now(), item.id);
     if (source.safe_mode && isFbRestriction(message)) {
       db.query("UPDATE sources SET status='paused', problem_message=?, updated_at=? WHERE id=?")
@@ -1220,7 +1288,9 @@ async function workerTick() {
     db.query(`UPDATE sources SET status='running', cooldown_until=NULL, problem_message=NULL, updated_at=?
       WHERE status='paused' AND cooldown_until IS NOT NULL AND cooldown_until<=?
       AND problem_message LIKE 'Safe Mode cooldown until%'`).run(now(), now());
-    const stuck=db.query("UPDATE queue_items SET status='waiting' WHERE status='working' AND updated_at < ?").run(now() - 15 * 60000);
+    const stuckRows=db.query("SELECT q.id,q.video_url,s.account_id,p.page_id FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id WHERE q.status='working' AND q.updated_at < ?").all(now() - 15 * 60000);
+    for(const r of stuckRows){ db.query("UPDATE page_video_ledger SET status='uncertain',updated_at=? WHERE account_id=? AND page_id=? AND fingerprint=?").run(now(),r.account_id,String(r.page_id),videoFingerprint(r.video_url)); }
+    const stuck=db.query("UPDATE queue_items SET status='failed',next_attempt_at=NULL,error='Upload was interrupted. Check this Page on Facebook before retrying, so the same video does not post twice.' WHERE status='working' AND updated_at < ?").run(now() - 15 * 60000);
     db.query("UPDATE queue_items SET story_status='waiting' WHERE story_status='working' AND updated_at < ?").run(now() - 15 * 60000);
     db.query(`UPDATE queue_items SET story_status='waiting', story_next_attempt_at=NULL, updated_at=?
       WHERE story_status='failed' AND story_next_attempt_at IS NOT NULL AND story_next_attempt_at<=? AND story_attempts<3`).run(now(), now());
@@ -2411,7 +2481,8 @@ async function api(req, path) {
     const q = String(url.searchParams.get("search") || "").trim();
     const per = Math.min(100, Math.max(10, Number(url.searchParams.get("per")) || 50));
     const page = Math.max(1, Number(url.searchParams.get("page")) || 1);
-    const where = q ? "source_id=? AND (title LIKE ? OR video_url LIKE ?)" : "source_id=?";
+    const visible = "status IN ('waiting','failed','working')";
+    const where = q ? `source_id=? AND ${visible} AND (title LIKE ? OR video_url LIKE ?)` : `source_id=? AND ${visible}`;
     const args = q ? [s.id, `%${q}%`, `%${q}%`] : [s.id];
     const total = db.query(`SELECT COUNT(*) n FROM queue_items WHERE ${where}`).get(...args).n;
     const items = db.query(`SELECT * FROM queue_items WHERE ${where} ORDER BY COALESCE(scheduled_at, 9999999999999), id LIMIT ? OFFSET ?`)
@@ -2427,7 +2498,9 @@ async function api(req, path) {
     const links = [...new Set(String(body.links || "").split(/\s+/).map((x) => x.trim()).filter((x) => /^https?:\/\//.test(x)))].slice(0, 1000);
     if (!links.length) return fail("Paste at least one full video link, one per line.");
     let added = 0, skipped = 0;
+    const pg = db.query("SELECT page_id FROM pages WHERE id=?").get(s.page_row_id);
     for (const link of links) {
+      if (pg && queueDuplicateOnPage(account.id, pg.page_id, videoFingerprint(link))) { skipped++; continue; }
       const r = db.query("INSERT OR IGNORE INTO queue_items(source_id,video_url,created_at,updated_at) VALUES(?,?,?,?)").run(s.id, link.slice(0, 800), now(), now());
       r.changes ? added++ : skipped++;
     }
@@ -2449,6 +2522,7 @@ async function api(req, path) {
       const srcRow = db.query("SELECT cooldown_until FROM sources WHERE id=?").get(item.source_id);
       if (srcRow?.cooldown_until && srcRow.cooldown_until > now())
         return fail(`Safe Mode cooldown until ${new Date(srcRow.cooldown_until).toISOString()}. Facebook gave this Page a temporary posting limit, so retry waits. The video is not lost.`, 409);
+      db.query("DELETE FROM page_video_ledger WHERE queue_item_id=? AND status='uncertain'").run(item.id);
       db.query("UPDATE queue_items SET status='waiting', error=NULL, attempts=0, next_attempt_at=NULL, updated_at=? WHERE id=?").run(now(), item.id);
     }
     if (body.storyRetry && ["failed", "skipped"].includes(item.story_status) && item.status === "posted") {
