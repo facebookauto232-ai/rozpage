@@ -249,7 +249,7 @@ function fbPageCard(w,p){
     <option value="facebook" ${!src||src.schedule_mode==="facebook"?"selected":""}>2-week rolling scheduling (safe, slow)</option>
     <option value="daily" ${src&&src.schedule_mode==="daily"?"selected":""}>Daily posting</option></select></details>
   <div id="src-times-${p.id}">${times.slice(0,perDay).map((t,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="src-time-${p.id}" value="${esc(t)}">`).join("")}</div>
-  <label>Fixed hashtags (auto title + hashtags)</label>
+  <label>Your fixed hashtags (automatic title + 5 hashtags per video)</label>
   <input id="src-tags-${p.id}" placeholder="#motivation #pakistan" value="${esc(src?src.fixed_hashtags:"")}">
   <button class="primary wide" onclick="savePageSource(${p.id},${src?src.id:"null"})">Save source &amp; plan</button>
   ${src?`<button class="${src.status==="paused"?"green":""} wide" style="font-size:18px" onclick="sourceStatus(${src.id},'${src.status==="paused"?"running":"paused"}')">${src.status==="paused"?"▶ Start Uploading":"⏸ Pause Uploading"}</button>
@@ -383,8 +383,9 @@ async function openQueue(id,keep){
     ${q.error?`<p class="bad">${esc(q.error)}</p>`:""}</span></div>
     <label><input type="checkbox" ${q.selected?"checked":""} onchange="toggleVideo(${q.id},this.checked)"> Use this video</label>
     ${q.status==="failed"?`<button onclick="retryVideo(${q.id})">Retry</button>`:""}
-    <details><summary>Caption</summary><textarea id="cap-${q.id}" rows="4">${esc(q.caption)}</textarea>
-    <button onclick="saveCaption(${q.id})">Save my caption</button><small> Empty = the app builds title + hashtags from the video's own title.</small></details></div>`).join("")||`<p class="dim">No videos yet. Tap Scan all short videos.</p>`}
+    <div class="note" style="margin:8px 0;white-space:pre-line;overflow-wrap:anywhere"><small><strong>WILL POST AS</strong>${q.captionEdited?" (your edited caption)":" (automatic title + 5 hashtags)"}</small><br>${esc(q.postCaption||q.caption||q.title||"")}</div>
+    <details><summary>Edit caption</summary><textarea id="cap-${q.id}" rows="4" placeholder="Leave empty for automatic title + 5 hashtags">${esc(q.captionEdited?q.caption:"")}</textarea>
+    <button onclick="saveCaption(${q.id})">Save my caption</button><small> Empty = automatic title + 5 hashtags for this video. Your typed caption is never overwritten.</small></details></div>`).join("")||`<p class="dim">No videos yet. Tap Scan all short videos.</p>`}
   <div class="row"><button class="grow" ${d.page<=1?"disabled":""} onclick="queuePage(${id},${d.page-1})">← Previous 50</button>
   <button class="grow" ${d.page>=d.pages?"disabled":""} onclick="queuePage(${id},${d.page+1})">Next 50 →</button></div></div>`;
   if(!keep)box.scrollIntoView({behavior:"smooth"});

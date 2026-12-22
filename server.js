@@ -336,13 +336,94 @@ async function testPageToken(page) {
     return { ok: false, message };
   }
 }
-function cleanCaption(raw, fixedHashtags) {
-  let t = String(raw || "").replace(/https?:\/\/\S+/g, " ").replace(/@[\w.]+/g, " ").replace(/\s+/g, " ").trim();
-  const ownTags = [...new Set((t.match(/#[\p{L}\p{N}_]+/gu) || []).map((x) => x.toLowerCase()))];
-  t = t.replace(/#[\p{L}\p{N}_]+/gu, " ").replace(/\s+/g, " ").trim();
-  const fixed = String(fixedHashtags || "").split(/[\s,]+/).filter(Boolean).map((x) => (x.startsWith("#") ? x : "#" + x).toLowerCase());
-  const tags = [...new Set([...ownTags, ...fixed, "#reels", "#fbreels", "#viral", "#trending", "#shorts"])].slice(0, 8);
-  return [t || "New video", "", tags.join(" ")].join("\n").slice(0, 2000);
+// Automatic Facebook Reels caption (Hira 2026-12-22): every video gets
+// its own clean title from its real metadata plus exactly 5 hashtags —
+// topic tags from that video, the user's fixed tags, and Reels reach
+// tags, deduplicated. Nothing is invented beyond the source metadata.
+// Hand-edited captions are never passed through here.
+const CAPTION_STOP = new Set(("the a an and or of to in on for with this that you your yours is are was were be been it its as at by from how what when where why who will would can could should just watch video videos short shorts reel reels tiktok youtube instagram facebook viral trending fyp foryou foryoupage follow subscribe like share comment original sound part full new latest today amazing best top must see dont do not no yes my me we our they them he she his her their about into over under more most very really so too also then than but if hai hain ka ki ke ko se mein me par aur ya ye yeh woh wo bhi kar kya nahi nahin ap aap").split(" "));
+const CAPTION_GENERIC_TAGS = new Set(["#reels", "#reel", "#fbreels", "#facebookreels", "#viral", "#viralreels", "#viralvideo", "#trending", "#trendingreels", "#shorts", "#short", "#tiktok", "#youtube", "#instagram", "#fyp", "#foryou", "#foryoupage", "#explore", "#explorepage", "#follow", "#like", "#share"]);
+const CAPTION_TOPICS = [
+  [/history|historical|ancient|empire|war|battle|king|queen|century|documentary/i, ["#history", "#historyfacts"]],
+  [/motivat|success|mindset|discipline|habit|goal|inspir/i, ["#motivation", "#successmindset"]],
+  [/funny|comedy|laugh|joke|meme/i, ["#funny", "#comedy"]],
+  [/recipe|cooking|food|kitchen|biryani|chef|tasty/i, ["#foodie", "#recipe"]],
+  [/travel|trip|tour|city|country|mountain|beach|village/i, ["#travel", "#travelreels"]],
+  [/phone|tech|gadget|computer|software|app\b|ai\b/i, ["#technology", "#techreels"]],
+  [/cat|dog|animal|bird|horse|lion|pet/i, ["#animals", "#animallovers"]],
+  [/football|cricket|sport|match|player|goalkeeper/i, ["#sports", "#sportsreels"]],
+  [/makeup|beauty|skincare|fashion|outfit|dress/i, ["#beauty", "#fashionreels"]],
+  [/business|money|finance|marketing|sales|entrepreneur/i, ["#business", "#businesstips"]],
+  [/health|fitness|workout|exercise|diet|yoga/i, ["#health", "#fitness"]],
+  [/\bstory\b|drama|romantic|emotional|\bsad\b|\blove\b/i, ["#story", "#emotional"]],
+];
+function normalizeTag(raw) {
+  const cleaned = String(raw || "").trim().replace(/^#+/, "").replace(/[^\p{L}\p{N}_]+/gu, "");
+  return cleaned.length >= 2 && cleaned.length <= 40 ? "#" + cleaned.toLowerCase() : "";
+}
+function captionTitle(raw, context = {}) {
+  let t = String(raw || "")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/@[\p{L}\p{N}_.]+/gu, " ")
+    .replace(/#[\p{L}\p{N}_]+/gu, " ")
+    .replace(/\b(original sound|watch (till|until) (the )?end|follow (me|for more)|subscribe( now)?|link in bio|check (my )?bio)\b[^.!?|]*/gi, " ")
+    .replace(/\b(tiktok|youtube shorts?|instagram reels?|facebook reels?)\b/gi, " ")
+    .replace(/[|•·_~]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[-–—:;,.!? ]+|[-–—:;, ]+$/g, "");
+  // Keep the meaningful first sentence/clause; long source captions make
+  // poor Reels titles. Question/exclamation hooks are kept whole.
+  const first = t.split(/(?<=[.!?])\s+/)[0] || t;
+  if (first.length >= 18) t = first;
+  t = t.replace(/[.!]+$/g, "").trim();
+  if (t.length > 95) {
+    const cut = t.slice(0, 95);
+    t = (cut.slice(0, Math.max(40, cut.lastIndexOf(" "))) || cut).trim().replace(/[-–—:;,]+$/g, "");
+  }
+  if (!t || /^(short video|video|reel|new video)$/i.test(t)) {
+    const who = String(context.accountName || "").replace(/@[\p{L}\p{N}_.]+/gu, "").replace(/[^\p{L}\p{N} ]+/gu, " ").replace(/\s+/g, " ").trim();
+    const idPart = String(context.videoUrl || "").match(/(?:video\/|shorts\/|reel\/|v=)([\p{L}\p{N}_-]{5,})/u)?.[1];
+    t = who ? `${who} video` : "New video";
+    if (idPart) t += ` ${idPart.slice(-6)}`;
+  }
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+function buildAutoCaption(raw, fixedHashtags, context = {}) {
+  const sourceText = String(raw || "");
+  const title = captionTitle(sourceText, context);
+  const ownTags = [...new Set((sourceText.match(/#[\p{L}\p{N}_]+/gu) || []).map(normalizeTag).filter((x) => x && !CAPTION_GENERIC_TAGS.has(x)))];
+  const words = [...new Set((title.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])
+    .filter((w) => w.length >= 3 && !CAPTION_STOP.has(w) && !/^\d+$/.test(w)))];
+  const topicTags = [...ownTags];
+  for (const [pattern, tags] of CAPTION_TOPICS) if (pattern.test(sourceText + " " + title)) topicTags.push(...tags);
+  // A two-word topic tag reads better than single words when available
+  // (e.g. #suezcanal), then the strongest single keywords.
+  if (words.length >= 2) topicTags.push(normalizeTag(words[0] + words[1]));
+  topicTags.push(...words.map(normalizeTag));
+  const fixed = [...new Set(String(fixedHashtags || "").split(/[\s,]+/).map(normalizeTag).filter(Boolean))];
+  const reach = ["#fbreels", "#viralreels", "#trendingreels", "#reels"];
+  const tags = [];
+  const add = (tag, limit) => { if (tag && tags.length < limit && !tags.includes(tag)) tags.push(tag); };
+  // Mix, never spam: topic tags first, up to 2 fixed tags, then Reels
+  // reach tags, always exactly 5 in total.
+  const topicQuota = fixed.length ? 2 : 3;
+  for (const tag of [...new Set(topicTags)]) { if (tags.length >= topicQuota) break; add(tag, 5); }
+  fixed.slice(0, 2).forEach((tag) => add(tag, 5));
+  for (const tag of reach) { if (tags.length >= 5) break; add(tag, 5); }
+  for (const tag of [...fixed, ...topicTags]) { if (tags.length >= 5) break; add(tag, 5); }
+  return { title, hashtags: tags.slice(0, 5), caption: `${title}\n\n${tags.slice(0, 5).join(" ")}`.slice(0, 2000) };
+}
+function cleanCaption(raw, fixedHashtags, context = {}) {
+  return buildAutoCaption(raw, fixedHashtags, context).caption;
+}
+function postCaptionFor(item, source, downloadTitle = "") {
+  if (item.caption_edited && String(item.caption || "").trim()) {
+    const caption = String(item.caption).trim();
+    return { title: caption.split("\n")[0].slice(0, 250), hashtags: [...new Set(caption.match(/#[\p{L}\p{N}_]+/gu) || [])], caption, edited: true };
+  }
+  const raw = [item.caption, item.title, downloadTitle].find((x) => String(x || "").trim()) || "";
+  return { ...buildAutoCaption(raw, source?.fixed_hashtags, { accountName: source?.account_name, videoUrl: item.video_url }), edited: false };
 }
 // ---------------------------------------------------------------------------
 // Source scanning: bring ALL short vertical videos from a source profile /
@@ -739,7 +820,7 @@ async function downloadVideo(url) {
 async function uploadToFacebook(page, item, source, scheduledAt) {
   const token = decryptToken(page.token_enc);
   const { bytes, title } = await downloadVideo(item.video_url);
-  const caption = item.caption_edited && item.caption ? item.caption : cleanCaption(item.caption || item.title || title, source.fixed_hashtags);
+  const caption = postCaptionFor(item, source, title).caption;
   const form = new FormData();
   form.append("source", new Blob([bytes], { type: "video/mp4" }), "video.mp4");
   form.append("title", caption.split("\n")[0].slice(0, 250));
@@ -2157,7 +2238,8 @@ async function api(req, path) {
     const args = q ? [s.id, `%${q}%`, `%${q}%`] : [s.id];
     const total = db.query(`SELECT COUNT(*) n FROM queue_items WHERE ${where}`).get(...args).n;
     const items = db.query(`SELECT * FROM queue_items WHERE ${where} ORDER BY COALESCE(scheduled_at, 9999999999999), id LIMIT ? OFFSET ?`)
-      .all(...args, per, (page - 1) * per);
+      .all(...args, per, (page - 1) * per)
+      .map((item) => { const post = postCaptionFor(item, s); return { ...item, postTitle: post.title, postHashtags: post.hashtags, postCaption: post.caption, captionEdited: post.edited }; });
     return json({ items, total, page, per, pages: Math.max(1, Math.ceil(total / per)),
       scan: { status: s.scan_status, found: s.scan_found, added: s.scan_added, skippedLong: s.scan_skipped_long, error: s.scan_error } });
   }
@@ -2179,7 +2261,13 @@ async function api(req, path) {
     const item = db.query("SELECT q.* FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE q.id=? AND s.account_id=?").get(Number(body.id), account.id);
     if (!item) return fail("Video not found.", 404);
     if (typeof body.selected === "boolean") db.query("UPDATE queue_items SET selected=?, updated_at=? WHERE id=?").run(body.selected ? 1 : 0, now(), item.id);
-    if (typeof body.caption === "string") db.query("UPDATE queue_items SET caption=?, caption_edited=1, updated_at=? WHERE id=?").run(body.caption.slice(0, 2000), now(), item.id);
+    if (typeof body.caption === "string") {
+      const editedCaption = body.caption.trim().slice(0, 2000);
+      // Empty box = back to automatic title + hashtags; a typed caption is
+      // hand-edited and automatic captions never overwrite it.
+      db.query("UPDATE queue_items SET caption=?, caption_edited=?, updated_at=? WHERE id=?")
+        .run(editedCaption, editedCaption ? 1 : 0, now(), item.id);
+    }
     if (body.retry && item.status === "failed") {
       const srcRow = db.query("SELECT cooldown_until FROM sources WHERE id=?").get(item.source_id);
       if (srcRow?.cooldown_until && srcRow.cooldown_until > now())
