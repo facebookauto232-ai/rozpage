@@ -377,6 +377,10 @@ const FB_SCHEDULE_GLOBAL_GAP_MS = envMs("ROZPAGE_FB_SCHEDULE_GLOBAL_GAP_MS", 600
 const FB_PUBLISH_GLOBAL_GAP_MS = envMs("ROZPAGE_FB_PUBLISH_GLOBAL_GAP_MS", 20000);
 const FB_COOLDOWN_MS = envMs("ROZPAGE_FB_COOLDOWN_MS", 12 * 3600000);
 const FB_GATE_MAX_WAIT_MS = envMs("ROZPAGE_FB_GATE_MAX_WAIT_MS", 150000);
+// Rolling schedule window (Hira 2026-12-22): schedule only about 2 weeks
+// ahead on Facebook, created slowly through the pacing gate; the worker
+// tops up as days pass. Never burst-create a long window at once.
+const FB_SCHEDULE_WINDOW_MS = envMs("ROZPAGE_FB_SCHEDULE_WINDOW_MS", 14 * 86400000);
 const isFbRateLimit = (msg) => /limit how often|try again later|rate.?limit|too many (posts|requests|actions)|temporarily (blocked|restricted)|\(#(4|17|32|341|613)\b/i.test(String(msg || ""));
 const isFbRestriction = (msg) => !isFbRateLimit(msg) && /restrict|policy|permission|blocked|spam|abuse|quality|not allowed|\(#(200|368|10)\b/i.test(String(msg || ""));
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -956,7 +960,8 @@ function tiktokAccountView(r) {
     nextAt: db.query("SELECT MIN(scheduled_at) t FROM tiktok_queue WHERE tiktok_account_id=? AND status='waiting' AND scheduled_at IS NOT NULL").get(r.id)?.t ?? null };
 }
 // 24/7 worker: every 5 minutes, recover stuck items, publish due videos
-// (daily mode), and keep about 25 days scheduled ahead (facebook mode).
+// (daily mode), and keep about 2 weeks scheduled ahead (facebook mode),
+// topped up slowly as days pass — never burst-created.
 // Facebook Pages only.
 let workerRunning = false;
 async function workerTick() {
@@ -989,7 +994,7 @@ async function workerTick() {
       WHERE q.status='waiting' AND q.selected=1 AND s.status='running' AND s.schedule_mode='facebook'
       AND (s.cooldown_until IS NULL OR s.cooldown_until<=?)
       AND q.scheduled_at > ? AND q.scheduled_at <= ? ORDER BY q.scheduled_at LIMIT 4`)
-      .all(now(), now() + 10 * 60000, now() + 25 * 86400000);
+      .all(now(), now() + 10 * 60000, now() + FB_SCHEDULE_WINDOW_MS);
     for (const r of ahead) { const res = await processItem(r.id, "schedule"); if (res.rateLimited) break; }
   } catch (e) { console.error("Worker error:", e); }
   workerRunning = false;
@@ -1953,6 +1958,8 @@ async function api(req, path) {
     const sourcesRows = db.query("SELECT * FROM sources WHERE account_id=? ORDER BY id").all(account.id).map((s) => ({
       ...s, times: JSON.parse(s.times || "[]"),
       counts: Object.fromEntries(db.query("SELECT status, COUNT(*) n FROM queue_items WHERE source_id=? GROUP BY status").all(s.id).map((r) => [r.status, r.n])),
+      scheduledUntil: db.query("SELECT MAX(scheduled_at) t FROM queue_items WHERE source_id=? AND status='scheduled'").get(s.id)?.t ?? null,
+      scheduleWindowDays: 14,
       nextAt: db.query(`SELECT COALESCE(
         (SELECT MIN(scheduled_at) FROM queue_items WHERE source_id=? AND status IN ('waiting','scheduled') AND scheduled_at>?),
         (SELECT MIN(scheduled_at) FROM queue_items WHERE source_id=? AND status='waiting' AND scheduled_at IS NOT NULL)) t`).get(s.id, now(), s.id)?.t ?? null,
@@ -2189,7 +2196,7 @@ async function api(req, path) {
     // One tap works on a small batch so the request never times out; the
     // 24/7 worker keeps going by itself after that.
     const rows = db.query(`SELECT id, scheduled_at FROM queue_items WHERE source_id=? AND status='waiting' AND selected=1 AND scheduled_at IS NOT NULL
-      AND scheduled_at <= ? ORDER BY scheduled_at LIMIT 3`).all(s.id, s.schedule_mode === "facebook" ? now() + 25 * 86400000 : now());
+      AND scheduled_at <= ? ORDER BY scheduled_at LIMIT 3`).all(s.id, s.schedule_mode === "facebook" ? now() + FB_SCHEDULE_WINDOW_MS : now());
     if (s.cooldown_until && s.cooldown_until > now())
       return json({ ok: true, tried: 0, results: [], message: `Safe Mode cooldown until ${new Date(s.cooldown_until).toISOString()}. Facebook gave this Page a temporary posting limit, so RozPage will not post or schedule until then. Waiting videos are safe, not lost. Check Page Quality in Meta Business Suite.` });
     const results = [];

@@ -89,7 +89,7 @@ function home(){
   const b=PUB.brand;
   shell(`
   <div class="card"><h1>Your Facebook Pages, posted every day — by themselves.</h1>
-  <p>Connect your Facebook ID, select your Pages, give every Page its own source and times, and ${esc(b.name)} schedules them on Facebook up to 25 days ahead. No Page token to find or paste. Close the app. The server keeps working.</p>
+  <p>Connect your Facebook ID, select your Pages, give every Page its own source and times, and ${esc(b.name)} schedules them on Facebook about 2 weeks ahead, slowly and safely, and adds more as days pass. No Page token to find or paste. Close the app. The server keeps working.</p>
   <ol><li>Tap a plan below — WhatsApp opens with that plan already written.</li>
   <li>Pay the seller (or ask for the free trial). You get your personal key.</li>
   <li>Come back here, create your account, enter the key once. Done.</li></ol>
@@ -235,6 +235,7 @@ function fbPageCard(w,p){
   <span class="pill">${disc?"Disconnected":src?esc(src.status):"Needs source"}</span><br>
   <span class="${p.last_test_status==="connected"?"good":p.last_test_status==="failed"?"bad":"warn"}">${esc(p.last_test_message||"Not tested yet")}</span>
   ${src?`<br><small>Waiting ${src.counts.waiting||0} · Scheduled ${src.counts.scheduled||0} · Posted ${src.counts.posted||0} · Failed ${src.counts.failed||0}${src.nextAt?` · Next ${when(src.nextAt)}`:""}</small>
+  ${src.scheduledUntil?`<br><small>Scheduled on Facebook until ${when(src.scheduledUntil)}. RozPage adds more videos slowly by itself (about 2 weeks ahead), so Facebook does not limit this Page.</small>`:""}
   ${src.problem_message?`<p class="bad">${esc(src.problem_message)}</p>`:""}
   ${src.cooldown_until&&src.cooldown_until>Date.now()?`<p class="warn">Safe Mode cooldown — do not resume before ${when(src.cooldown_until)}. Waiting videos are safe, not lost.</p>`:""}
   ${src.scan_status==="scanning"?`<br><span class="warn">Scanning… ${src.scan_found||0} short videos found so far</span>`
@@ -245,7 +246,7 @@ function fbPageCard(w,p){
   <div class="row"><span class="grow"><label>Videos/day</label><select id="src-perday-${p.id}" onchange="drawPageTimes(${p.id})">
     ${[1,2,3].map(n=>`<option ${perDay===n?"selected":""}>${n}</option>`).join("")}</select></span>
   </div><details><summary>More options</summary><label>Mode</label><select id="src-mode-${p.id}">
-    <option value="facebook" ${!src||src.schedule_mode==="facebook"?"selected":""}>25-day Facebook scheduling</option>
+    <option value="facebook" ${!src||src.schedule_mode==="facebook"?"selected":""}>2-week rolling scheduling (safe, slow)</option>
     <option value="daily" ${src&&src.schedule_mode==="daily"?"selected":""}>Daily posting</option></select></details>
   <div id="src-times-${p.id}">${times.slice(0,perDay).map((t,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="src-time-${p.id}" value="${esc(t)}">`).join("")}</div>
   <label>Fixed hashtags (auto title + hashtags)</label>
