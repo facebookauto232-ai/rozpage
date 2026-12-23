@@ -1278,8 +1278,25 @@ const ttSetupMessage = "TikTok app setup is needed first. The Owner must save th
 // Pasted credentials often arrive with spaces, line breaks or quotes around
 // them (phone copy/paste). Clean those off on save AND on every use, so an
 // already-saved dirty value heals itself without re-pasting.
+// Heal legacy saved shapes: plain string, JSON string, or an object wrapping
+// the value ({clientKey}/{client_key}/{key}/{value}). Never stringify an
+// object into "[object Object]" and send that to TikTok as the client_key.
+function credentialString(v, depth = 0) {
+  if (v == null || depth > 4) return "";
+  if (typeof v === "object") {
+    for (const f of ["clientKey", "client_key", "key", "value", "secret", "clientSecret", "client_secret"]) {
+      if (v[f] != null) { const s = credentialString(v[f], depth + 1); if (s) return s; }
+    }
+    return "";
+  }
+  let x = String(v).trim();
+  if ((x.startsWith("{") && x.endsWith("}")) || (x.startsWith("[") && x.endsWith("]"))) {
+    try { const s = credentialString(JSON.parse(x), depth + 1); if (s) return s; } catch { /* keep raw */ }
+  }
+  return x === "[object Object]" ? "" : x;
+}
 function cleanCredential(v) {
-  let x = String(v ?? "").replace(/[\u200B-\u200D\uFEFF]/g, "");
+  let x = credentialString(v).replace(/[\u200B-\u200D\uFEFF]/g, "");
   for (let i = 0; i < 4; i++) {
     const y = x.trim().replace(/^[\s"'`\u201C\u201D\u2018\u2019]+/, "").replace(/[\s"'`\u201C\u201D\u2018\u2019]+$/, "");
     if (y === x) break;
@@ -1312,9 +1329,12 @@ function tiktokConfig() {
   const envKey = cleanCredential(process.env.TIKTOK_CLIENT_KEY || "");
   const envSecret = cleanCredential(process.env.TIKTOK_CLIENT_SECRET || "");
   if (envKey && envSecret) return { clientKey: envKey, clientSecret: envSecret, source: "env" };
-  const saved = getSetting("tiktok_app", null);
-  if (saved?.clientKey && saved?.secretEnc) {
-    try { return { clientKey: cleanCredential(saved.clientKey), clientSecret: cleanCredential(decryptToken(saved.secretEnc)), source: "admin" }; } catch { return null; }
+  let saved = getSetting("tiktok_app", null);
+  if (typeof saved === "string") { try { saved = JSON.parse(saved); } catch { saved = null; } }
+  const savedKey = cleanCredential(saved?.clientKey ?? saved?.client_key ?? saved?.key ?? "");
+  const secretEnc = credentialString(saved?.secretEnc ?? saved?.secret_enc ?? saved?.clientSecretEnc ?? "");
+  if (savedKey && secretEnc) {
+    try { return { clientKey: savedKey, clientSecret: cleanCredential(decryptToken(secretEnc)), source: "admin" }; } catch { return null; }
   }
   return null;
 }
@@ -3319,7 +3339,8 @@ async function api(req, path) {
         if (keyProblem) return fail(keyProblem);
         if (!clientSecret && !existing) return fail("Paste the TikTok Client Secret. It is encrypted and never shown again.");
         if (clientSecret) { const sp = tiktokSecretProblem(clientSecret); if (sp) return fail(sp); }
-        setSetting("tiktok_app", { clientKey, secretEnc: clientSecret ? encryptToken(clientSecret) : getSetting("tiktok_app", {}).secretEnc });
+        const prev = getSetting("tiktok_app", {}) || {};
+        setSetting("tiktok_app", { clientKey, secretEnc: clientSecret ? encryptToken(clientSecret) : credentialString(prev.secretEnc ?? prev.secret_enc ?? prev.clientSecretEnc ?? "") });
         if (typeof body.audited === "boolean") setSetting("tiktok_audited", body.audited);
         const mask = tiktokKeyMask(clientKey);
         audit("tiktok_app_saved", `Client Key ${mask.display}`);

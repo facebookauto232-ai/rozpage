@@ -557,7 +557,8 @@ async function adminView(){
     <input id="tt-redirect" readonly value="${esc(t.redirectUri)}">
     <button class="wide" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.querySelector('#tt-redirect').value);this.textContent='Copied ✓'">Copy Redirect URI</button>
     <p class="dim">In TikTok Developers → your app → Login Kit → Redirect URI → paste this exact link. It must match letter by letter.</p>
-    <label>Step 2 — Client Key</label><input id="tt-key" autocomplete="off" placeholder="${t.clientKeyMask?"Saved: "+esc(t.clientKeyMask)+" — paste again only to change it":"Paste the Client Key from TikTok Developers"}">
+    <label>Step 2 — Client Key</label><input id="tt-key" autocomplete="off" placeholder="${t.clientKeyMask?"Saved: "+esc(t.clientKeyMask.display||"")+" — paste again only to change it":"Paste the Client Key from TikTok Developers"}">
+    ${t.clientKeyMask?`<p class="note">Saved Client Key check: <strong>${esc(t.clientKeyMask.display||"")}</strong>. Compare the first 2 and last 2 letters with TikTok Developers → your app → Credentials (<strong>Production</strong>, not Sandbox). If they do not match, paste the Production Client Key above and the Production Client Secret below, then tap Save. Never send the secret in chat.</p>`:""}
     <label>Step 3 — Client Secret</label><input id="tt-secret" type="password" autocomplete="off" placeholder="${t.secretSaved?"Saved — leave empty to keep it":"Paste the Client Secret — hidden, never shown again"}">
     <p class="dim"><strong>Production or Sandbox?</strong> Use the <strong>Production</strong> Client Key + Secret for real accounts. Sandbox keys only work with TikTok test users. Never mix a Production key with a Sandbox secret.</p>
     <label><input type="checkbox" id="tt-audited" ${t.audited?"checked":""}> TikTok Direct Post Audit is APPROVED (public posting allowed)</label>
