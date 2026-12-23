@@ -40,7 +40,7 @@ small{color:var(--dim)}pre{white-space:pre-wrap;background:var(--alt);padding:10
 <main id="app"><p>Loading RozPage…</p></main>
 <script>
 const $=s=>document.querySelector(s), app=$("#app");
-let PUB=null, ME=null, VIEW="home", QUEUE_SOURCE=null, QUEUE=[], PAGE_TAB={}, Q_KIND="link";
+let PUB=null, ME=null, VIEW="home", QUEUE_SOURCE=null, QUEUE=[], PAGE_TAB={}, Q_KIND="link", TT_QUEUE_ACCT=null, TT_Q_KIND="link", TT_WS=null, TT_OPEN=false;
 let FB_SEARCH="", FB_FILTER="all", FB_PAGE=1, FB_SELECTED=new Set(), FB_COLLAPSED=new Set(), FB_BULK_PREVIEW=null, PEND_SEARCH="";
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(path,body){
@@ -71,7 +71,12 @@ async function boot(){
   const q=new URLSearchParams(location.search);
   if(q.get("fb")==="choose")FLASH="Facebook ID login done. Tick your Pages below, then tap Connect selected Pages.";
   if(q.get("fb")==="error")FLASH=q.get("msg")||"Facebook connection did not finish. Tap Connect Facebook ID and try again.";
-  if(q.get("fb"))history.replaceState(null,"","/");
+  const tt=q.get("tt");
+  if(tt){TT_OPEN=true;FLASH=tt==="connected"?"TikTok account connected ✓ Now choose videos, times and who can watch, then Start Uploading."
+   :tt==="notsetup"?"TikTok is not set up yet. The owner must finish Admin → TikTok Setup first."
+   :tt==="cancelled"?"TikTok login was cancelled. Nothing changed. Tap Connect TikTok Account to try again."
+   :tt==="needlicense"?"Your license is not active. Enter your key first."
+   :"TikTok connection failed. Nothing changed. Tap Connect TikTok Account and try again.";}
   PUB=await api("/api/public");
   document.title=PUB.brand.name;
   try{ME=await api("/api/me")}catch{ME=null}
@@ -152,8 +157,10 @@ async function appView(){
     <button class="primary wide">Activate my key</button></form>
     ${link?`<a class="btn green wide" target="_blank" rel="noopener" href="${link}">I need a key — WhatsApp the seller</a>`:""}</div>`);
   }
+  if(TT_OPEN){TT_OPEN=false;MODULE="tiktok"}
   if(MODULE==="home")return overviewView();
   if(MODULE==="history")return historyView();
+  if(MODULE==="tiktok")return tiktokView();
   const w=await api("/api/workspace");
   const fb=await api("/api/facebook/status").catch(()=>({configured:false}));
   const pend=await api("/api/facebook/pending").catch(()=>({pages:[]}));
@@ -477,7 +484,7 @@ async function saveCaption(id){await api("/api/queue/update",{id,caption:$("#cap
 let ADMIN_TAB="dashboard";
 async function adminView(){
   if(!ME||ME.account.role!=="owner")return go("app");
-  const tabs=[["dashboard","Dashboard"],["customers","Customers"],["keys","License Keys"],["facebook","Facebook Setup"],["settings","Brand & Prices"]];
+  const tabs=[["dashboard","Dashboard"],["customers","Customers"],["keys","License Keys"],["facebook","Facebook Setup"],["tiktok","TikTok Setup"],["settings","Brand & Prices"]];
   let body="";
   if(ADMIN_TAB==="dashboard"){const d=await api("/api/admin/dashboard");
     body=`<div class="card"><h2>Your business</h2><div class="plans">
@@ -540,6 +547,27 @@ async function adminView(){
     <button class="primary wide" onclick="saveFacebookApp()">Save Meta app</button>
     ${f.source==="env"?`<p class="dim">Note: this server also has Facebook app settings in its environment variables, and those are used first.</p>`:""}
     <p class="dim">After saving, go to My App and tap the big Connect Facebook ID button. Log in with one Facebook ID, select your Pages, tap Allow, then tick your Pages in RozPage.</p></div>`}
+  if(ADMIN_TAB==="tiktok"){const t=await api("/api/admin/tiktok");
+    body=`<div class="card"><h2>TikTok Setup (Owner only)</h2>
+    <p>This one TikTok app powers the <strong>Connect TikTok Account</strong> button for you and your customers. Customers never see the Client Secret.</p>
+    <p class="${t.configured?"good":"warn"}">${t.configured?"TikTok app setup is saved. Now test Connect TikTok Account with one of your own TikTok accounts.":"TikTok is installed, but Connect will not work until this setup is saved."}</p>
+    ${t.keyProblem?`<p class="bad">${esc(t.keyProblem)}</p>`:""}
+    <div id="a-msg"></div>
+    <label>Step 1 — Copy this Redirect URI into your TikTok app</label>
+    <input id="tt-redirect" readonly value="${esc(t.redirectUri)}">
+    <button class="wide" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.querySelector('#tt-redirect').value);this.textContent='Copied ✓'">Copy Redirect URI</button>
+    <p class="dim">In TikTok Developers → your app → Login Kit → Redirect URI → paste this exact link. It must match letter by letter.</p>
+    <label>Step 2 — Client Key</label><input id="tt-key" autocomplete="off" placeholder="${t.clientKeyMask?"Saved: "+esc(t.clientKeyMask)+" — paste again only to change it":"Paste the Client Key from TikTok Developers"}">
+    <label>Step 3 — Client Secret</label><input id="tt-secret" type="password" autocomplete="off" placeholder="${t.secretSaved?"Saved — leave empty to keep it":"Paste the Client Secret — hidden, never shown again"}">
+    <p class="dim"><strong>Production or Sandbox?</strong> Use the <strong>Production</strong> Client Key + Secret for real accounts. Sandbox keys only work with TikTok test users. Never mix a Production key with a Sandbox secret.</p>
+    <label><input type="checkbox" id="tt-audited" ${t.audited?"checked":""}> TikTok Direct Post Audit is APPROVED (public posting allowed)</label>
+    <p class="dim">Leave this unticked until TikTok really approves the audit. While unticked, RozPage posts private Only-me test videos only — this keeps accounts safe.</p>
+    <button class="primary wide" onclick="saveTikTokApp()">Save TikTok setup</button>
+    ${t.source==="env"?`<p class="dim">Note: this server also has TikTok settings in its environment variables, and those are used first.</p>`:""}
+    <h3>Approval checklist</h3>
+    <ol><li>App Review: Login Kit + Content Posting API (user.info.basic, video.upload, video.publish) with a demo video of the full flow.</li>
+    <li>Direct Post Audit: shows who-can-watch choice, comment/duet/stitch switches, ad + AI labels, agreement box.</li>
+    <li>Until both pass: private Only-me posts, private TikTok account, max 5 users per day.</li></ol></div>`}
   if(ADMIN_TAB==="settings"){const b=PUB.brand;
     body=`<div class="card"><h2>Brand &amp; prices</h2><div id="a-msg"></div>
     <label>App name</label><input id="b-name" value="${esc(b.name)}">
@@ -565,6 +593,10 @@ async function saveFacebookApp(){
   try{const d=await api("/api/admin/facebook",{appId:$("#fb-appid").value,appSecret:$("#fb-secret").value,configurationId:$("#fb-configid").value});
   FLASH=d.message||"Meta app saved.";render()}catch(e){$("#a-msg").innerHTML=errBox(e)}
 }
+async function saveTikTokApp(){
+  try{const d=await api("/api/admin/tiktok",{clientKey:$("#tt-key").value,clientSecret:$("#tt-secret").value,audited:$("#tt-audited").checked});
+  FLASH=d.message||"TikTok setup saved.";render()}catch(e){$("#a-msg").innerHTML=errBox(e)}
+}
 async function saveSettings(){
   const plans=PUB.plans.map((p,i)=>({...p,pricePkr:Number($("#pl-price-"+i).value),maxPages:Number($("#pl-pages-"+i).value),maxDevices:Number($("#pl-dev-"+i).value),defaultDays:Number($("#pl-days-"+i).value)}));
   await api("/api/admin/settings",{brand:{name:$("#b-name").value,tagline:$("#b-tagline").value,whatsapp:$("#b-wa").value,supportEmail:$("#b-email").value},plans});
@@ -574,16 +606,17 @@ boot().catch(e=>{app.innerHTML=`<div class="card"><h1>RozPage</h1><p class="bad"
 
 // ---- Dashboard modules: Facebook Pages only ----
 let MODULE="home";
-function moduleTabs(){const tabs=[["home","🏠 Dashboard"],["facebook","📘 Facebook Pages"],["history","⚠️ History / Problems"]];
+function moduleTabs(){const tabs=[["home","🏠 Dashboard"],["facebook","📘 Facebook Pages"],["tiktok","🎵 TikTok Accounts"],["history","⚠️ History / Problems"]];
  return `<div class="card"><div class="row">${tabs.map(t=>`<button class="grow tab ${MODULE===t[0]?"on":""}" onclick="setModule('${t[0]}')">${t[1]}</button>`).join("")}</div>
- <p class="dim" style="margin:8px 0 0">RozPage is only for Facebook Pages: connect Facebook IDs, give every Page its own source and times, and videos upload automatically.</p></div>`;}
+ <p class="dim" style="margin:8px 0 0">Facebook Pages and TikTok Accounts, side by side: every Page and every TikTok account has its own videos and times, and uploads automatically.</p></div>`;}
 function setModule(m){MODULE=m;VIEW="app";render();window.scrollTo(0,0)}
 async function overviewView(){
  const o=await api("/api/overview");const c=o.counts,a=o.analytics||{best:[],needsAttention:[],daily:[],totals:{}},safe=o.safeMode||{warnings:[]};
  const card=(n,l,m)=>`<button class="plan grow" onclick="setModule('${m}')"><div class="price">${n}</div>${l}</button>`;
  const maxDaily=Math.max(1,...(a.daily||[]).map(d=>d.posted+d.failed));
  shell(moduleTabs()+`<div class="card"><h1>Your dashboard</h1><p class="dim">Tap any box to open it. Worker checks every 5 minutes${o.worker&&o.worker.lastAt?` · last check ${when(o.worker.lastAt)}`:""} · auto-retry ON · daily source rescan ON.</p>
- <div class="row">${card(c.pages,"Facebook Pages","facebook")}${card(c.facebookIds,"Facebook IDs","facebook")}${card(c.problems,"Problems","history")}</div>
+ <div class="row">${card(c.pages,"Facebook Pages","facebook")}${card(c.tiktokAccounts||0,"TikTok Accounts","tiktok")}${card(c.problems,"Problems","history")}</div>
+ <p><span class="pill">🎵 TikTok uploading ${c.tiktokRunning||0}</span> <span class="pill">TikTok waiting ${c.tiktokWaiting||0}</span> <span class="pill">TikTok posted ${c.tiktokPosted||0}</span>${c.tiktokFailed?` <span class="pill">TikTok problems ${c.tiktokFailed}</span>`:""}</p>
  <p><span class="pill">Running ${c.running}</span> <span class="pill">Paused ${c.paused}</span>
  <span class="pill">Waiting ${c.waiting||0}</span> <span class="pill">Scheduled ${c.scheduled}</span> <span class="pill">Posted ${c.posted}</span> <span class="pill">Failed ${c.failed}</span></p>
  <div class="row"><a class="btn grow" href="/api/export.csv">⬇ Pages CSV</a><a class="btn grow" href="/api/export-queue.csv">⬇ Queue CSV</a><a class="btn grow" href="/api/export-analytics.csv">⬇ Analytics CSV</a><button class="grow" onclick="installHelp()">📱 Install App</button></div></div>
@@ -614,6 +647,216 @@ async function historyView(){
  <p class="${o.counts.problems?"bad":"good"}">${o.counts.problems?o.counts.problems+" problem(s) need attention. Open Facebook Pages to see the exact reason and Retry.":"No problems. Everything is clean."}</p>
  ${o.activity.map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join("")||'<p class="dim">No history yet.</p>'}</div>`);
 }
+
+// ---- TikTok Accounts: same simple style as Facebook Pages ----
+function ttPrivacyLabel(v){return {PUBLIC_TO_EVERYONE:"Everyone (public)",MUTUAL_FOLLOW_FRIENDS:"Friends",FOLLOWER_OF_CREATOR:"Followers",SELF_ONLY:"Only me (private)"}[v]||v}
+function ttCard(a){
+  const c=a.creator||{};
+  const options=(c.privacy_level_options&&c.privacy_level_options.length)?c.privacy_level_options:["SELF_ONLY"];
+  const times=(a.times&&a.times.length?a.times:["09:00","13:00","19:00"]).slice(0,3);
+  while(times.length<3)times.push(["09:00","13:00","19:00"][times.length]);
+  const audited=TT_WS.tiktokStatus&&TT_WS.tiktokStatus.audited;
+  const tab=a.source_type==="upload"?"upload":"link";
+  const cats=TT_WS.categories||[];
+  return `<div class="card" id="tt-card-${a.id}">
+  <h2>${a.avatar_url?`<img src="${esc(a.avatar_url)}" alt="" style="width:38px;height:38px;border-radius:50%;vertical-align:middle;margin-right:8px">`:"🎵 "}${esc(a.display_name||"TikTok account")}</h2>
+  <p><span class="pill">${a.username?"@"+esc(a.username):"TikTok"}</span>
+  <span class="pill">${a.plan_status==="running"?"🟢 Uploading ON":"⏸ Paused"}</span>
+  <span class="pill">${a.linkCount||0} source videos</span><span class="pill">${a.myCount||0} My Videos</span>
+  <span class="pill">${a.postedCount||0} posted</span>${a.failedCount?`<span class="pill">⚠ ${a.failedCount} problems</span>`:""}</p>
+  ${a.status!=="connected"?`<p class="bad">This TikTok account needs reconnecting. Tap Connect TikTok Account above and log in with this same account.</p>`:""}
+  <div class="row" style="gap:8px">
+    <button class="grow ${tab==="link"?"primary":""}" onclick="ttSwitchTab(${a.id},'link')">🔗 Source Link</button>
+    <button class="grow ${tab==="upload"?"primary":""}" onclick="ttSwitchTab(${a.id},'upload')">📱 My Videos</button>
+  </div>
+  ${tab==="link"?`<div style="margin-top:10px">
+    <label>Paste your source link — your own TikTok, YouTube Shorts or Instagram profile, or one video link</label>
+    <input id="tt-src-${a.id}" placeholder="https://www.tiktok.com/@youraccount" value="${esc(a.source_input||"")}">
+    <label><input type="checkbox" id="tt-src-rights-${a.id}"> This is my own account, or I have permission to post these videos.</label>
+    <button class="primary wide" onclick="ttSaveSource(${a.id})">🔎 Find Videos</button>
+    <p class="dim" id="tt-scan-${a.id}">${a.scan_status==="scanning"?"Finding short vertical videos…":a.scan_status==="done"?`Found ${a.scan_found||0} short vertical videos. Long/wide videos are skipped.`:"Only short vertical videos are used."}</p>
+    ${a.scan_error?`<p class="bad">${esc(a.scan_error)}</p>`:""}
+    <button class="wide" onclick="ttOpenQueue(${a.id},'link')">👀 See Videos (${a.linkCount||0})</button>
+  </div>`:`<div style="margin-top:10px">
+    <label>Video category</label>
+    <select id="tt-cat-${a.id}" onchange="document.querySelector('#tt-custom-wrap-${a.id}').style.display=this.value==='Other'?'block':'none'">
+      ${cats.map(x=>`<option ${x===(a.category||"Funny")?"selected":""}>${esc(x)}</option>`).join("")}</select>
+    <div id="tt-custom-wrap-${a.id}" style="display:${(a.category||"")==="Other"?"block":"none"}">
+      <label>Your category name</label><input id="tt-custom-${a.id}" value="${esc(a.custom_category||"")}" placeholder="Example: Village Life"></div>
+    <p class="dim">Saved videos: ${TT_WS.myVideos?TT_WS.myVideos.used:0} / ${TT_WS.myVideos&&TT_WS.myVideos.limit!=null?TT_WS.myVideos.limit:"unlimited"} (same limit as Facebook My Videos). Title + 5 hashtags are made automatically. The file is deleted after TikTok confirms the post.</p>
+    <label>Choose videos from your phone (you can pick many)</label>
+    <input type="file" id="tt-files-${a.id}" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv" multiple>
+    <label><input type="checkbox" id="tt-my-rights-${a.id}"> These are my own videos, or I have permission to post them.</label>
+    <button class="primary wide" id="tt-upload-btn-${a.id}" onclick="ttUpload(${a.id})">⬆ Upload My Videos</button>
+    <p class="dim" id="tt-upload-msg-${a.id}"></p>
+    <button class="wide" onclick="ttOpenQueue(${a.id},'upload')">👀 See My Videos (${a.myCount||0})</button>
+  </div>`}
+  <div id="tt-queue-${a.id}"></div>
+  <h3>Posting plan</h3>
+  <label>Videos per day</label>
+  <select id="tt-perday-${a.id}">${[1,2,3].map(n=>`<option ${n===(a.videos_per_day||1)?"selected":""}>${n}</option>`).join("")}</select>
+  <label>Posting times (Pakistan time)</label>
+  <div class="row">${times.map((t,i)=>`<input class="grow" type="time" id="tt-time-${a.id}-${i}" value="${esc(t)}">`).join("")}</div>
+  <label>Your fixed hashtags (optional, added to every caption)</label>
+  <input id="tt-tags-${a.id}" value="${esc(a.fixed_hashtags||"")}" placeholder="#yourtag #yourpage">
+  <label>Who can watch? <small>(you must choose — TikTok does not allow a ready-selected choice)</small></label>
+  <select id="tt-privacy-${a.id}">
+    <option value="" ${!a.privacy_level?"selected":""}>— Choose who can watch —</option>
+    ${options.map(o=>`<option value="${esc(o)}" ${o===a.privacy_level?"selected":""}>${esc(ttPrivacyLabel(o))}${!audited&&o!=="SELF_ONLY"?" (after TikTok approval)":""}</option>`).join("")}
+  </select>
+  ${!audited?`<p class="warn">TikTok approval is not finished yet. For test posting choose <strong>Only me</strong> and make this TikTok account private. Public posting starts after TikTok App Review + Direct Post Audit.</p>`:""}
+  <label><input type="checkbox" id="tt-comment-${a.id}" ${a.allow_comment?"checked":""} ${c.comment_disabled?"disabled":""}> Allow comments${c.comment_disabled?" (turned off in your TikTok settings)":""}</label>
+  <label><input type="checkbox" id="tt-duet-${a.id}" ${a.allow_duet?"checked":""} ${c.duet_disabled?"disabled":""}> Allow Duet${c.duet_disabled?" (turned off in your TikTok settings)":""}</label>
+  <label><input type="checkbox" id="tt-stitch-${a.id}" ${a.allow_stitch?"checked":""} ${c.stitch_disabled?"disabled":""}> Allow Stitch${c.stitch_disabled?" (turned off in your TikTok settings)":""}</label>
+  <label><input type="checkbox" id="tt-commercial-${a.id}" ${a.commercial_disclosure?"checked":""} onchange="document.querySelector('#tt-brand-wrap-${a.id}').style.display=this.checked?'block':'none'"> This video promotes a brand, product or service</label>
+  <div id="tt-brand-wrap-${a.id}" style="display:${a.commercial_disclosure?"block":"none"}">
+    <label><input type="checkbox" id="tt-brand-organic-${a.id}" ${a.brand_organic?"checked":""}> My own brand</label>
+    <label><input type="checkbox" id="tt-brand-content-${a.id}" ${a.brand_content?"checked":""}> Paid partnership / branded content</label>
+  </div>
+  <label><input type="checkbox" id="tt-ai-${a.id}" ${a.ai_generated?"checked":""}> This video is AI-generated or AI-edited (TikTok AI label)</label>
+  <label><input type="checkbox" id="tt-consent-${a.id}" ${a.music_consent_at?"checked":""}> I agree: RozPage may post these videos to this TikTok account at my times, with the choices above. I confirm I have the right to post this content and the music in it, and I accept TikTok's Music Usage Confirmation and Branded Content Policy where they apply.</label>
+  <div id="tt-msg-${a.id}"></div>
+  <button class="wide" onclick="ttSavePlan(${a.id},'save')">💾 Save plan</button>
+  ${a.plan_status==="running"
+    ?`<button class="wide" onclick="ttSavePlan(${a.id},'pause')" style="margin-top:8px">⏸ Pause Uploading</button>`
+    :`<button class="primary wide" onclick="ttSavePlan(${a.id},'start')" style="margin-top:8px;font-size:18px;padding:16px">▶ Start Uploading</button>`}
+  <details style="margin-top:10px"><summary>More actions</summary>
+    <button class="wide" onclick="ttRefresh(${a.id})">🔄 Refresh TikTok settings</button>
+    <button class="wide" onclick="ttRunNow(${a.id})" style="margin-top:8px">Post next video now (test)</button>
+    <button class="danger wide" onclick="ttDisconnect(${a.id})" style="margin-top:8px">Disconnect this TikTok account</button>
+    <p class="dim">Disconnect removes this account and its waiting videos from RozPage. Videos already on TikTok stay on TikTok.</p>
+  </details></div>`;
+}
+async function tiktokView(){
+  TT_WS=await api("/api/workspace");
+  const list=(TT_WS&&TT_WS.tiktokAccounts)||[];
+  const st=(TT_WS&&TT_WS.tiktokStatus)||{};
+  shell(moduleTabs()+`<div class="card"><h2>🎵 TikTok Accounts</h2>
+  <p>Connect each TikTok account one by one. Every account gets its own card, videos and times — just like Facebook Pages.</p>
+  ${st.audited?`<p class="good">TikTok approval is complete. Public posting is allowed with your chosen privacy.</p>`
+    :`<p class="warn"><strong>Honest status:</strong> TikTok App Review + Direct Post Audit are not finished yet. Until TikTok approves, RozPage can post <strong>private Only-me test videos only</strong> (account must be private, max 5 users per day). Public posting starts after approval.</p>`}
+  ${st.configured?`<button class="primary wide" style="padding:16px;font-size:18px" onclick="ttConnect()">＋ Connect TikTok Account</button>
+  <p class="dim">Tap, log in with one TikTok account, allow RozPage. To add another account, tap again and log in with the next account.</p>`
+    :`<p class="bad">TikTok is not set up yet. The owner must finish Admin → TikTok Setup first.</p>`}
+  </div>
+  ${list.map(ttCard).join("")||`<div class="card"><p class="dim">No TikTok account connected yet. Tap the big Connect button above.</p></div>`}
+  <div id="queue-box"></div>`);
+}
+function ttPlanBody(id,action){
+  const perDay=Number(document.querySelector("#tt-perday-"+id).value);
+  const times=[0,1,2].slice(0,perDay).map(i=>document.querySelector("#tt-time-"+id+"-"+i).value).filter(Boolean);
+  const catEl=document.querySelector("#tt-cat-"+id);
+  return {id,action,videosPerDay:perDay,times,
+    privacyLevel:document.querySelector("#tt-privacy-"+id).value||null,
+    allowComment:document.querySelector("#tt-comment-"+id).checked,
+    allowDuet:document.querySelector("#tt-duet-"+id).checked,
+    allowStitch:document.querySelector("#tt-stitch-"+id).checked,
+    commercialDisclosure:document.querySelector("#tt-commercial-"+id).checked,
+    brandOrganic:document.querySelector("#tt-brand-organic-"+id).checked,
+    brandContent:document.querySelector("#tt-brand-content-"+id).checked,
+    aiGenerated:document.querySelector("#tt-ai-"+id).checked,
+    musicConsent:document.querySelector("#tt-consent-"+id).checked,
+    fixedHashtags:document.querySelector("#tt-tags-"+id).value,
+    category:catEl?catEl.value:undefined,
+    customCategory:document.querySelector("#tt-custom-"+id)?document.querySelector("#tt-custom-"+id).value:undefined,
+    tzOffsetMinutes:-new Date().getTimezoneOffset()};
+}
+async function ttConnect(){
+  try{const d=await api("/api/tiktok/connect/start",{});location.href=d.url}
+  catch(e){alert(e.message)}
+}
+async function ttSavePlan(id,action){
+  const box=document.querySelector("#tt-msg-"+id);
+  try{const d=await api("/api/tiktok/plan",ttPlanBody(id,action));FLASH=d.message;render()}
+  catch(e){if(box)box.innerHTML=errBox(e);else alert(e.message)}
+}
+async function ttSwitchTab(id,tab){
+  const a=(TT_WS.tiktokAccounts||[]).find(x=>x.id===id);if(!a)return;
+  try{await api("/api/tiktok/plan",{...ttPlanBody(id,"save"),sourceType:tab});}
+  catch(e){/* keep local switch even if plan incomplete */}
+  a.source_type=tab;render();
+}
+async function ttSaveSource(id){
+  const box=document.querySelector("#tt-scan-"+id);
+  try{const d=await api("/api/tiktok/source",{id,input:document.querySelector("#tt-src-"+id).value,
+    rights:document.querySelector("#tt-src-rights-"+id).checked});
+    FLASH=d.message;render();
+    setTimeout(()=>ttPollScan(id),4000);
+  }catch(e){if(box)box.innerHTML=errBox(e)}
+}
+async function ttPollScan(id){
+  try{const d=await api("/api/tiktok/source/scan?id="+id);
+    if(d.status==="scanning"){setTimeout(()=>ttPollScan(id),5000);return}
+    FLASH=d.error||(`Found ${d.found||0} short vertical videos. Tap See Videos.`);render();
+  }catch(e){}
+}
+async function ttUpload(id){
+  const input=document.querySelector("#tt-files-"+id);
+  const msg=document.querySelector("#tt-upload-msg-"+id);
+  const btn=document.querySelector("#tt-upload-btn-"+id);
+  if(!input.files.length){msg.innerHTML=errBox(new Error("Tap Choose videos and pick at least one video from your phone."));return}
+  if(!document.querySelector("#tt-my-rights-"+id).checked){msg.innerHTML=errBox(new Error("Please tick the box first: these are my own videos, or I have permission."));return}
+  const form=new FormData();
+  form.append("accountId",id);
+  form.append("category",document.querySelector("#tt-cat-"+id).value);
+  const custom=document.querySelector("#tt-custom-"+id);
+  form.append("customCategory",custom?custom.value:"");
+  form.append("rights","true");
+  for(const f of input.files)form.append("videos",f);
+  btn.disabled=true;btn.textContent="Uploading… please wait";
+  try{
+    const r=await fetch("/api/tiktok/my-videos/upload",{method:"POST",body:form,credentials:"same-origin"});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(d.error||"Upload failed. Check internet and tap Upload again.");
+    FLASH=d.message+(d.errors&&d.errors.length?" "+d.errors.join(" "):"");render();
+  }catch(e){btn.disabled=false;btn.textContent="⬆ Upload My Videos";msg.innerHTML=errBox(e)}
+}
+async function ttOpenQueue(id,kind){
+  TT_QUEUE_ACCT=id;TT_Q_KIND=kind;
+  const d=await api(`/api/tiktok/queue?accountId=${id}&kind=${kind}`);
+  const box=document.querySelector("#tt-queue-"+id);if(!box)return;
+  box.innerHTML=`<div class="card" style="margin-top:10px"><h3>${kind==="upload"?"My Videos":"Source Videos"} (${d.total} waiting/failed)</h3>
+  <p class="dim">Posted videos disappear from this list. RozPage remembers them privately so the same video never posts again on this account.</p>
+  ${d.items.map((q,i)=>`<div class="item"><div class="row">
+    ${q.thumbUrl?`<img loading="lazy" decoding="async" src="${esc(q.thumbUrl)}" alt="" style="width:64px;height:96px;object-fit:cover;border-radius:8px">`:""}
+    <span class="grow"><strong>#${i+1} ${esc(q.title||q.original_name||"Video")}</strong><br>
+    <span class="pill">${esc(q.status)}</span> <small>${when(q.scheduled_at)}</small><br>
+    ${q.kind==="upload"?`<small>${esc(q.original_name||"My video")}${q.file_size?` · ${(q.file_size/1048576).toFixed(1)} MB`:""}</small>`
+      :`<a href="${esc(q.video_url)}" target="_blank" rel="noopener">${esc((q.video_url||"").slice(0,70))}</a>`}
+    ${q.error?`<p class="bad">${esc(q.error)}</p>`:""}</span></div>
+    <label><input type="checkbox" ${q.selected?"checked":""} onchange="ttToggle(${q.id},this.checked)"> Use this video</label>
+    ${q.status==="failed"?`<button onclick="ttRetry(${q.id})">Retry</button>`:""}
+    <button onclick="ttMove(${q.id},'up')">↑ Up</button><button onclick="ttMove(${q.id},'down')">↓ Down</button>
+    <button class="danger" onclick="ttDelete(${q.id})">Delete</button>
+    <div class="note" style="margin:8px 0;white-space:pre-line;overflow-wrap:anywhere"><small><strong>WILL POST AS</strong>${q.captionEdited?" (your edited caption)":" (automatic title + 5 hashtags)"}</small><br>${esc(q.postCaption||"")}</div>
+    ${q.kind==="upload"?`<details><summary>Edit video title</summary><input id="tt-title-${q.id}" value="${esc(q.title||"")}"><button onclick="ttSaveTitle(${q.id})">Save title</button></details>`:""}
+    <details><summary>Edit caption</summary><textarea id="tt-cap-${q.id}" rows="4" placeholder="Leave empty for automatic title + 5 hashtags">${esc(q.captionEdited?q.caption:"")}</textarea>
+    <button onclick="ttSaveCaption(${q.id})">Save my caption</button></details>
+  </div>`).join("")||`<p class="dim">No videos waiting here yet.</p>`}</div>`;
+  box.scrollIntoView({behavior:"smooth"});
+}
+async function ttToggle(id,selected){await api("/api/tiktok/queue/update",{id,selected});ttOpenQueue(TT_QUEUE_ACCT,TT_Q_KIND)}
+async function ttRetry(id){try{await api("/api/tiktok/queue/update",{id,retry:true})}catch(e){FLASH=e.message}render()}
+async function ttMove(id,move){await api("/api/tiktok/queue/update",{id,move});ttOpenQueue(TT_QUEUE_ACCT,TT_Q_KIND)}
+async function ttDelete(id){if(!confirm("Delete this video from RozPage? It will not post."))return;
+  try{const d=await api("/api/tiktok/queue/update",{id,delete:true});FLASH=d.message}catch(e){FLASH=e.message}render()}
+async function ttSaveTitle(id){await api("/api/tiktok/queue/update",{id,title:document.querySelector("#tt-title-"+id).value});FLASH="Video title saved.";render()}
+async function ttSaveCaption(id){await api("/api/tiktok/queue/update",{id,caption:document.querySelector("#tt-cap-"+id).value});FLASH="Caption saved.";render()}
+async function ttRefresh(id){
+  try{const d=await api("/api/tiktok/creator-info",{id});FLASH=d.message||"TikTok settings refreshed.";render()}
+  catch(e){alert(e.message)}
+}
+async function ttRunNow(id){
+  if(!confirm("Post the next video now as a test? Before TikTok approval it will be private (Only me)."))return;
+  try{const d=await api("/api/tiktok/queue/run",{id});FLASH=d.message;render()}
+  catch(e){alert(e.message)}
+}
+async function ttDisconnect(id){
+  if(!confirm("Disconnect this TikTok account from RozPage? Waiting videos for this account will be removed. Videos already on TikTok stay."))return;
+  try{const d=await api("/api/tiktok/disconnect",{id});FLASH=d.message;render()}
+  catch(e){alert(e.message)}
+}
+
 </script>
 </body>
 </html>

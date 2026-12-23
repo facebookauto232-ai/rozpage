@@ -162,6 +162,23 @@ db.exec("CREATE INDEX IF NOT EXISTS idx_pages_fb_user ON pages(account_id, fb_us
 db.exec("CREATE INDEX IF NOT EXISTS idx_queue_source_status ON queue_items(source_id, status, scheduled_at);");
 db.exec("CREATE INDEX IF NOT EXISTS idx_sources_page ON sources(page_row_id);");
 db.exec("CREATE INDEX IF NOT EXISTS idx_queue_source_url ON queue_items(source_id, video_url);");
+// TikTok Accounts restored 2026-12-23 (Hira asked again): each TikTok card
+// has Source Link | My Videos tabs like Facebook Page cards. Heal-forward.
+for (const [c,d] of [["source_type","source_type TEXT NOT NULL DEFAULT 'link'"],["source_input","source_input TEXT NOT NULL DEFAULT ''"],
+ ["source_platform","source_platform TEXT"],["source_name","source_name TEXT"],["category","category TEXT NOT NULL DEFAULT 'Funny'"],
+ ["custom_category","custom_category TEXT NOT NULL DEFAULT ''"],["fixed_hashtags","fixed_hashtags TEXT NOT NULL DEFAULT ''"],
+ ["scan_status","scan_status TEXT"],["scan_found","scan_found INTEGER NOT NULL DEFAULT 0"],["scan_error","scan_error TEXT"],["scan_at","scan_at INTEGER"]])
+  addColumn("tiktok_accounts", c, d);
+for (const [c,d] of [["kind","kind TEXT NOT NULL DEFAULT 'link'"],["thumbnail_url","thumbnail_url TEXT"],["duration_sec","duration_sec INTEGER"],
+ ["file_name","file_name TEXT"],["file_hash","file_hash TEXT"],["file_size","file_size INTEGER"],["original_name","original_name TEXT"],
+ ["thumb_name","thumb_name TEXT"],["sort_order","sort_order INTEGER NOT NULL DEFAULT 0"],["caption_edited","caption_edited INTEGER NOT NULL DEFAULT 0"]])
+  addColumn("tiktok_queue", c, d);
+db.exec(`CREATE TABLE IF NOT EXISTS tiktok_video_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+  tiktok_account_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, queue_id INTEGER,
+  status TEXT NOT NULL DEFAULT 'claimed', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  UNIQUE(tiktok_account_id, fingerprint))`);
+db.exec("CREATE INDEX IF NOT EXISTS idx_tt_queue_kind ON tiktok_queue(tiktok_account_id,kind,status,sort_order,id)");
 
 // First start only: load the owner's real brand / plans / Terms / Privacy
 // from config.json (exported from her RozPage Admin settings). No passwords,
@@ -526,8 +543,11 @@ function myVideoLimit(account) {
   return lic.planKey === "owner" ? Infinity : lic.planKey === "agency" ? 500 : lic.planKey === "pro" ? 200 : lic.planKey === "starter" ? 50 : 10;
 }
 function myVideoUsed(accountId) {
-  return db.query(`SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id
+  const fb = db.query(`SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id
     WHERE s.account_id=? AND q.kind='upload' AND q.file_name IS NOT NULL AND q.status IN ('waiting','working','scheduled','failed')`).get(accountId).n;
+  const tt = db.query(`SELECT COUNT(*) n FROM tiktok_queue WHERE account_id=? AND kind='upload'
+    AND file_name IS NOT NULL AND status IN ('waiting','working','processing','failed')`).get(accountId).n;
+  return fb + tt;
 }
 const MY_VIDEO_MAX_BYTES = Math.max(1024, Number(process.env.ROZPAGE_MY_VIDEO_MAX_BYTES) || 200 * 1024 * 1024);
 function uploadFilePath(item) {
@@ -1341,7 +1361,7 @@ async function refreshTikTokToken(row) {
   const d = await tiktokTokenRequest({ grant_type: "refresh_token", refresh_token: decryptToken(row.refresh_enc) });
   if (String(d.open_id) !== String(row.open_id)) throw new Error("TikTok refreshed a different account. Please connect this TikTok account again.");
   saveTikTokTokens(row.id, d);
-  return db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(row.id);
+  return db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(r.id);
 }
 async function tiktokAccess(row, forceRefresh = false) {
   let current = row;
@@ -1386,12 +1406,262 @@ function mp4DurationSec(bytes) {
     return timescale > 0 && duration > 0 ? duration / timescale : null;
   } catch { return null; }
 }
+const tiktokAudited = () => getSetting("tiktok_audited", false) === true;
 function tiktokAccountView(r) {
   const { access_enc, refresh_enc, open_id, ...rest } = r;
+  const byKind = (kind) => Object.fromEntries(db.query("SELECT status, COUNT(*) n FROM tiktok_queue WHERE tiktok_account_id=? AND COALESCE(kind,'link')=? GROUP BY status").all(r.id, kind).map((x) => [x.status, x.n]));
   return { ...rest, times: JSON.parse(r.times || '["19:00"]'),
     creator: r.creator_json ? JSON.parse(r.creator_json) : null,
     counts: Object.fromEntries(db.query("SELECT status, COUNT(*) n FROM tiktok_queue WHERE tiktok_account_id=? GROUP BY status").all(r.id).map((x) => [x.status, x.n])),
+    linkCounts: byKind("link"), myCounts: byKind("upload"), audited: tiktokAudited(),
+    linkCount: db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE tiktok_account_id=? AND COALESCE(kind,'link')='link' AND status IN ('waiting','failed','working','processing')").get(r.id).n,
+    myCount: db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE tiktok_account_id=? AND kind='upload' AND status IN ('waiting','failed','working','processing')").get(r.id).n,
+    postedCount: db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE tiktok_account_id=? AND status='posted'").get(r.id).n,
+    failedCount: db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE tiktok_account_id=? AND status='failed'").get(r.id).n,
     nextAt: db.query("SELECT MIN(scheduled_at) t FROM tiktok_queue WHERE tiktok_account_id=? AND status='waiting' AND scheduled_at IS NOT NULL").get(r.id)?.t ?? null };
+}
+function ttCaptionFor(item, acct, downloadedTitle = "") {
+  if (item.caption_edited && item.caption) return { title: item.caption.split("\n")[0].slice(0, 2200), caption: item.caption.slice(0, 2200), edited: true };
+  if ((item.kind || "link") === "upload") {
+    const c = categoryCaption(item, { category: acct.category, custom_category: acct.custom_category, fixed_hashtags: acct.fixed_hashtags });
+    const tags = [...new Set([...c.hashtags.filter(t => !["#fbreels","#viralreels","#reels"].includes(t)), "#tiktok", "#fyp"])].slice(0, 5);
+    return { title: c.title, hashtags: tags, caption: `${c.title}\n\n${tags.join(" ")}`.slice(0, 2200), edited: false, category: c.category };
+  }
+  const raw = item.caption || item.title || downloadedTitle || acct.caption || "";
+  const c = buildAutoCaption(raw, acct.fixed_hashtags, { accountName: acct.source_name, videoUrl: item.video_url });
+  return { ...c, caption: c.caption.slice(0, 2200) };
+}
+function ttLedgerExists(ttId, fingerprint, exceptId = null) {
+  const r = db.query("SELECT * FROM tiktok_video_ledger WHERE tiktok_account_id=? AND fingerprint=?").get(ttId, fingerprint);
+  return r && r.queue_id !== exceptId ? r : null;
+}
+function ttDuplicate(ttId, fingerprint, exceptId = null) {
+  if (ttLedgerExists(ttId, fingerprint, exceptId)) return true;
+  const rows = db.query("SELECT id,video_url,file_hash FROM tiktok_queue WHERE tiktok_account_id=? AND status IN ('waiting','working','processing','posted','failed')").all(ttId);
+  return rows.some(r => r.id !== exceptId && (r.file_hash ? `file:${r.file_hash}` === fingerprint : videoFingerprint(r.video_url) === fingerprint));
+}
+function ttDeleteUploadFile(item) {
+  if (!item?.file_name) return;
+  const full = uploadFilePath(item); if (full) try { unlinkSync(full); } catch {}
+  if (item.thumb_name) { const t = uploadFilePath({ file_name: item.thumb_name }); if (t) try { unlinkSync(t); } catch {} }
+  db.query("UPDATE tiktok_queue SET file_name=NULL, thumb_name=NULL, updated_at=? WHERE id=?").run(now(), item.id);
+}
+function reslotTikTok(acct) {
+  const times = JSON.parse(acct.times || '["19:00"]').slice(0, Math.max(1, acct.videos_per_day));
+  const kind = acct.source_type === "upload" ? "upload" : "link";
+  const items = db.query("SELECT * FROM tiktok_queue WHERE tiktok_account_id=? AND selected=1 AND COALESCE(kind,'link')=? AND status IN ('waiting','failed') ORDER BY sort_order, id").all(acct.id, kind);
+  const start = acct.start_date || new Date().toISOString().slice(0, 10);
+  const [y, m, d] = start.split("-").map(Number);
+  const taken = new Set(db.query("SELECT scheduled_at FROM tiktok_queue WHERE tiktok_account_id=? AND status IN ('posted','processing') AND scheduled_at IS NOT NULL").all(acct.id).map((r) => r.scheduled_at));
+  let slot = 0;
+  for (const item of items) {
+    let at;
+    do {
+      const day = Math.floor(slot / times.length);
+      const [hh, mm] = times[slot % times.length].split(":").map(Number);
+      at = Date.UTC(y, m - 1, d + day, hh || 19, mm || 0) - acct.tz_offset_minutes * 60000;
+      slot++;
+    } while (taken.has(at) && slot < 10000);
+    db.query("UPDATE tiktok_queue SET scheduled_at=?, updated_at=? WHERE id=?").run(at, now(), item.id);
+    taken.add(at);
+  }
+  db.query("UPDATE tiktok_queue SET scheduled_at=NULL WHERE tiktok_account_id=? AND (selected=0 OR COALESCE(kind,'link')<>?) AND status='waiting'").run(acct.id, kind);
+}
+async function checkTikTokStatus(item) {
+  let acct = db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(item.tiktok_account_id);
+  if (!acct || !item.publish_id) return { skipped: true };
+  try {
+    const { data } = await tiktokAuthed(acct, (token) => tiktokJson(`${TT_API}/v2/post/publish/status/fetch/`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=UTF-8" },
+      body: JSON.stringify({ publish_id: item.publish_id }),
+    }));
+    const st = data.data?.status;
+    if (st === "PUBLISH_COMPLETE") {
+      const postId = (data.data.publicaly_available_post_id || data.data.publicly_available_post_id || [])[0] || null;
+      db.query("UPDATE tiktok_queue SET status='posted', post_id=?, error=NULL, updated_at=? WHERE id=?").run(postId ? String(postId) : null, now(), item.id);
+      db.query("UPDATE tiktok_video_ledger SET status='posted', updated_at=? WHERE tiktok_account_id=? AND queue_id=?").run(now(), acct.id, item.id);
+      if (item.kind === "upload") ttDeleteUploadFile(item);
+      logActivity(item.account_id, "tiktok_posted", `${acct.display_name}: video posted on TikTok.`);
+      return { ok: true, status: "posted" };
+    }
+    if (st === "FAILED") {
+      const reason = ttCleanError(`TikTok processing failed: ${data.data.fail_reason || "unknown reason"}.`);
+      db.query("UPDATE tiktok_queue SET status='failed', error=?, updated_at=? WHERE id=?").run(reason, now(), item.id);
+      logActivity(item.account_id, "tiktok_failed", `${acct.display_name}: ${reason}`);
+      return { ok: false, status: "failed", error: reason };
+    }
+    db.query("UPDATE tiktok_queue SET status='processing', error=NULL, updated_at=? WHERE id=?").run(now(), item.id);
+    return { ok: true, status: "processing" };
+  } catch (e) {
+    const message = ttCleanError(e.message);
+    if (e.httpStatus === 429 || e.httpStatus >= 500 || e.code === "rate_limit_exceeded") {
+      db.query("UPDATE tiktok_queue SET status='processing', error=?, next_attempt_at=?, updated_at=? WHERE id=?")
+        .run(message, now() + Math.max(60, e.retryAfter || 300) * 1000, now(), item.id);
+      return { ok: false, status: "processing", error: message };
+    }
+    db.query("UPDATE tiktok_queue SET status='failed', error=?, updated_at=? WHERE id=?").run(message, now(), item.id);
+    return { ok: false, status: "failed", error: message };
+  }
+}
+async function processTikTokItem(itemId) {
+  const item = db.query("SELECT * FROM tiktok_queue WHERE id=?").get(itemId);
+  if (!item || item.status === "posted") return { skipped: true };
+  if (item.publish_id) return checkTikTokStatus(item);
+  let acct = db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(item.tiktok_account_id);
+  if (!acct) throw new Error("This TikTok account no longer exists.");
+  const owner = db.query("SELECT * FROM accounts WHERE id=?").get(acct.account_id);
+  if (!owner || owner.status === "blocked" || licenseFor(owner).status !== "active") return { skipped: true, reason: "license" };
+  if (!acct.privacy_level) return { ok: false, error: "Choose who can watch first. TikTok does not allow a ready-selected choice." };
+  if (!tiktokAudited() && acct.privacy_level !== "SELF_ONLY")
+    return { ok: false, error: "TikTok approval is not finished yet, so test posts must be Only me and this TikTok account must be private. Choose Only me, or finish TikTok App Review + Direct Post Audit for public posting. Nothing was posted." };
+  if (!acct.music_consent_at) return { ok: false, error: "Tick the agreement box first, then tap Start Uploading." };
+  const fingerprint = item.file_hash ? `file:${item.file_hash}` : videoFingerprint(item.video_url);
+  if (ttLedgerExists(acct.id, fingerprint, item.id))
+    return { ok: false, status: "failed", error: "This video was already posted or started on this TikTok account, so RozPage will not post it again." };
+  db.query("UPDATE tiktok_queue SET status='working', attempts=attempts+1, updated_at=? WHERE id=?").run(now(), item.id);
+  try {
+    const fetched = await fetchTikTokCreator(acct); acct = fetched.row;
+    const creator = fetched.creator;
+    if (creator.privacy_level_options.length && !creator.privacy_level_options.includes(acct.privacy_level))
+      throw new Error(`TikTok does not allow the chosen who-can-watch choice for this account now. Allowed: ${creator.privacy_level_options.join(", ")}. Choose again on the TikTok card.`);
+    let bytes, title = "", durationSec = item.duration_sec || null;
+    if (item.kind === "upload") {
+      const full = uploadFilePath(item);
+      if (!full || !existsSync(full)) throw new Error("Your saved My Videos file is missing on the server. Upload this video again, then retry.");
+      bytes = await Bun.file(full).arrayBuffer(); title = item.original_name || item.title || "";
+    } else {
+      ({ bytes, title, durationSec } = await downloadVideo(item.video_url));
+    }
+    const fileHash = createHash("sha256").update(Buffer.from(bytes)).digest("hex");
+    if (ttLedgerExists(acct.id, `file:${fileHash}`, item.id)) throw new Error("This same video file was already posted or started on this TikTok account, so RozPage will not post it again.");
+    const duration = durationSec || mp4DurationSec(bytes);
+    if (duration && creator.max_video_post_duration_sec && duration > creator.max_video_post_duration_sec)
+      throw new Error(`This video is ${Math.round(duration)} seconds, but this TikTok account can post at most ${creator.max_video_post_duration_sec} seconds. Nothing was posted.`);
+    if (bytes.byteLength > 4 * 1024 * 1024 * 1024) throw new Error("This video is over TikTok's 4 GB limit. Nothing was posted.");
+    const caption = ttCaptionFor(item, acct, title).caption.slice(0, 2200);
+    const size = bytes.byteLength;
+    const chunkSize = size < 5 * 1024 * 1024 ? size : 10 * 1024 * 1024;
+    const chunkCount = Math.max(1, Math.floor(size / chunkSize));
+    const postInfo = {
+      title: caption, privacy_level: acct.privacy_level,
+      disable_comment: !(acct.allow_comment && !creator.comment_disabled),
+      disable_duet: !(acct.allow_duet && !creator.duet_disabled),
+      disable_stitch: !(acct.allow_stitch && !creator.stitch_disabled),
+      brand_content_toggle: !!acct.brand_content, brand_organic_toggle: !!acct.brand_organic,
+      is_aigc: !!acct.ai_generated,
+    };
+    // Claim duplicate-once before TikTok starts the post.
+    for (const fp of [...new Set([fingerprint, `file:${fileHash}`])])
+      db.query(`INSERT INTO tiktok_video_ledger(account_id,tiktok_account_id,fingerprint,queue_id,status,created_at,updated_at)
+        VALUES(?,?,?,?,'claimed',?,?) ON CONFLICT(tiktok_account_id,fingerprint) DO UPDATE SET queue_id=excluded.queue_id, updated_at=excluded.updated_at`)
+        .run(acct.account_id, acct.id, fp, item.id, now(), now());
+    const { data: init } = await tiktokAuthed(acct, (token) => tiktokJson(`${TT_API}/v2/post/publish/video/init/`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=UTF-8" },
+      body: JSON.stringify({ post_info: postInfo, source_info: { source: "FILE_UPLOAD", video_size: size, chunk_size: chunkSize, total_chunk_count: chunkCount } }),
+    }));
+    const publishId = init.data?.publish_id, uploadUrl = init.data?.upload_url;
+    if (!publishId || !uploadUrl) throw new Error("TikTok accepted the start but returned no upload link. Check the TikTok account before retrying, so you do not post twice.");
+    db.query("UPDATE tiktok_queue SET publish_id=?, status='processing', updated_at=? WHERE id=?").run(String(publishId), now(), item.id);
+    const buf = Buffer.from(bytes);
+    for (let i = 0; i < chunkCount; i++) {
+      const start = i * chunkSize;
+      const end = i === chunkCount - 1 ? size : start + chunkSize;
+      const chunk = buf.subarray(start, end);
+      const res = await fetch(uploadUrl, { method: "PUT", signal: AbortSignal.timeout(300000),
+        headers: { "content-type": "video/mp4", "content-length": String(chunk.length), "content-range": `bytes ${start}-${end - 1}/${size}` },
+        body: chunk });
+      if (![200, 201, 206].includes(res.status)) {
+        const e = new Error(`TikTok file upload failed (HTTP ${res.status}). The post was started, so check TikTok before retrying.`);
+        e.httpStatus = res.status; throw e;
+      }
+    }
+    const fresh = db.query("SELECT * FROM tiktok_queue WHERE id=?").get(item.id);
+    for (let i = 0; i < 6; i++) {
+      const r = await checkTikTokStatus(fresh);
+      if (r.status !== "processing") return r;
+      await new Promise((resolve) => setTimeout(resolve, Number(process.env.TIKTOK_POLL_MS || 5000)));
+    }
+    return { ok: true, status: "processing", message: "TikTok is checking the video. RozPage will keep checking — it will not post it twice." };
+  } catch (e) {
+    let message = ttCleanError(e.message);
+    if (e.code === "unaudited_client_can_only_post_to_private_accounts")
+      message = "TikTok has not approved this app yet, so it can post only to private TikTok accounts, and posts stay private (Only me). Make this TikTok account private for testing, or finish TikTok approval for public posting. Nothing was posted.";
+    else if (e.code === "reached_active_user_cap")
+      message = "TikTok daily user limit reached for this app (before approval: at most 5 users in 24 hours). Try again tomorrow. Nothing was posted.";
+    else if (e.code === "spam_risk_too_many_posts")
+      message = "This TikTok account reached TikTok's daily posting limit. Try again later. Nothing was posted.";
+    const fresh = db.query("SELECT * FROM tiktok_queue WHERE id=?").get(item.id);
+    const retryable = !fresh.publish_id && (e.httpStatus === 429 || e.httpStatus >= 500 || e.code === "rate_limit_exceeded" || /fetch failed|network|timeout/i.test(message));
+    if (!fresh.publish_id) db.query("DELETE FROM tiktok_video_ledger WHERE queue_id=? AND status='claimed'").run(item.id);
+    if (retryable && fresh.attempts < 5) {
+      const waitMin = Math.max(5, Math.min(120, (e.retryAfter || 300) / 60)) * Math.pow(2, fresh.attempts - 1);
+      db.query("UPDATE tiktok_queue SET status='waiting', error=?, next_attempt_at=?, updated_at=? WHERE id=?")
+        .run(`${message} RozPage will retry automatically.`, now() + waitMin * 60000, now(), item.id);
+      return { ok: false, status: "waiting", error: message };
+    }
+    db.query("UPDATE tiktok_queue SET status='failed', error=?, updated_at=? WHERE id=?").run(message, now(), item.id);
+    if (["unaudited_client_can_only_post_to_private_accounts", "spam_risk_user_banned_from_posting", "scope_not_authorized"].includes(e.code)) {
+      db.query("UPDATE tiktok_accounts SET plan_status='paused', status='problem', last_error=?, updated_at=? WHERE id=?").run(message, now(), acct.id);
+    }
+    logActivity(item.account_id, "tiktok_failed", `${acct.display_name}: ${message}`);
+    return { ok: false, status: "failed", error: message };
+  }
+}
+const ttScanningNow = new Set();
+function ttPlatformOf(input) {
+  const host = (() => { try { return new URL(input).hostname.toLowerCase(); } catch { return ""; } })();
+  if (host.includes("tiktok.com")) return "tiktok";
+  if (host.includes("youtube.com") || host.includes("youtu.be")) return "youtube";
+  if (host.includes("instagram.com")) return "instagram";
+  return null;
+}
+function ttIsSingleVideo(input) {
+  return /tiktok\.com\/@[\w.]+\/video\/\d+/.test(input) || /youtube\.com\/shorts\/[\w-]+/.test(input)
+    || /youtu\.be\/[\w-]+/.test(input) || /instagram\.com\/(reel|reels|p)\/[\w-]+/.test(input) || /\.mp4($|\?)/i.test(input);
+}
+async function scanTikTokSource(acct) {
+  if (ttScanningNow.has(acct.id)) return { scanning: true };
+  ttScanningNow.add(acct.id);
+  let foundSoFar = 0, added = 0, skipped = 0;
+  const upd = (status, error = null) => db.query("UPDATE tiktok_accounts SET scan_status=?, scan_found=?, scan_error=?, scan_at=?, updated_at=? WHERE id=?")
+    .run(status, foundSoFar, error, now(), now(), acct.id);
+  upd("scanning");
+  try {
+    const input = String(acct.source_input || "").trim();
+    const platform = ttPlatformOf(input);
+    if (!platform && !/\.mp4($|\?)/i.test(input)) throw new Error("Paste a TikTok, YouTube Shorts or Instagram link. Only short vertical videos are used.");
+    const onPage = async (items, found) => {
+      foundSoFar = found;
+      for (const it of items) {
+        if (ttDuplicate(acct.id, videoFingerprint(it.url))) { skipped++; continue; }
+        const r = db.query(`INSERT OR IGNORE INTO tiktok_queue(account_id,tiktok_account_id,video_url,title,thumbnail_url,kind,created_at,updated_at)
+          VALUES(?,?,?,?,?,'link',?,?)`).run(acct.account_id, acct.id, it.url.slice(0, 800), String(it.title || "").slice(0, 300), it.thumb || null, now(), now());
+        r.changes ? added++ : skipped++;
+      }
+      upd("scanning");
+    };
+    let res;
+    if (ttIsSingleVideo(input)) {
+      await onPage([{ url: input, title: "", thumb: "" }], 1);
+      res = { name: acct.display_name, found: 1, note: "One video link added." };
+    } else if (platform === "youtube") res = await scanYouTube(input, onPage);
+    else if (platform === "tiktok") res = await scanTikTok(input, onPage);
+    else res = await scanInstagram(input, onPage);
+    foundSoFar = res.found;
+    db.query("UPDATE tiktok_accounts SET source_name=?, source_platform=? WHERE id=?").run(res.name || null, platform, acct.id);
+    upd("done", res.note || null);
+    const fresh = db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(acct.id);
+    reslotTikTok(fresh);
+    logActivity(acct.account_id, "tiktok_scan", `${acct.display_name}: source scan finished: ${res.found} short videos found, ${added} new added.`);
+    return { ...res, added, skipped };
+  } catch (e) {
+    const msg = String(e.message || e).slice(0, 500);
+    upd(foundSoFar ? "partial" : "failed", msg);
+    const fresh = db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(acct.id);
+    if (fresh && added) reslotTikTok(fresh);
+    logActivity(acct.account_id, "tiktok_scan_failed", `${acct.display_name}: source scan stopped: ${msg} (${foundSoFar} found, ${added} new saved)`);
+    return { found: foundSoFar, added, skipped, error: msg };
+  } finally { ttScanningNow.delete(acct.id); }
 }
 // 24/7 worker: every 5 minutes, recover stuck items, publish due videos
 // (daily mode), and keep about 2 weeks scheduled ahead (facebook mode),
@@ -1438,6 +1708,15 @@ async function workerTick() {
     // Due Stories (main post already published): paced, one batch small,
     // stop immediately on a Facebook limit. Story failure never touches
     // the main post.
+    db.query("UPDATE tiktok_queue SET status=CASE WHEN publish_id IS NOT NULL THEN 'processing' ELSE 'waiting' END WHERE status='working' AND updated_at < ?").run(now() - 15 * 60000);
+    const ttChecking = db.query(`SELECT id FROM tiktok_queue WHERE status='processing' AND publish_id IS NOT NULL
+      AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY id LIMIT 5`).all(now());
+    for (const r of ttChecking) await checkTikTokStatus(db.query("SELECT * FROM tiktok_queue WHERE id=?").get(r.id));
+    const ttDue = db.query(`SELECT q.id FROM tiktok_queue q JOIN tiktok_accounts a ON a.id=q.tiktok_account_id
+      WHERE q.status='waiting' AND q.selected=1 AND a.plan_status='running' AND COALESCE(q.kind,'link')=COALESCE(a.source_type,'link')
+      AND q.scheduled_at IS NOT NULL AND q.scheduled_at<=? AND (q.next_attempt_at IS NULL OR q.next_attempt_at<=?)
+      ORDER BY q.scheduled_at LIMIT 3`).all(now(), now());
+    for (const r of ttDue) await processTikTokItem(r.id);
     const stories = db.query(`SELECT q.id FROM queue_items q JOIN sources s ON s.id=q.source_id
       WHERE q.status='posted' AND q.story_status='waiting' AND s.story_enabled=1 AND s.status='running'
       AND (q.story_due_at IS NULL OR q.story_due_at<=?)
@@ -1749,6 +2028,12 @@ async function moduleApi(req,path,body,account,ownerOnly){
   const best=db.query(`SELECT p.label name,COUNT(q.id) posted FROM pages p LEFT JOIN sources s ON s.page_row_id=p.id LEFT JOIN queue_items q ON q.source_id=s.id AND q.status IN('posted','scheduled') WHERE p.account_id=? GROUP BY p.id ORDER BY posted DESC LIMIT 5`).all(account.id);
   const calendar=db.query(`SELECT q.scheduled_at at,p.label name,q.status FROM queue_items q JOIN sources s ON s.id=q.source_id JOIN pages p ON p.id=s.page_row_id WHERE s.account_id=? AND q.status IN ('waiting','scheduled') AND q.scheduled_at>? ORDER BY q.scheduled_at LIMIT 30`).all(account.id,now()-86400000);
   counts.waiting=db.query("SELECT COUNT(*) n FROM queue_items q JOIN sources s ON s.id=q.source_id WHERE s.account_id=? AND q.status='waiting' AND q.selected=1").get(account.id).n;
+  counts.tiktokAccounts=db.query("SELECT COUNT(*) n FROM tiktok_accounts WHERE account_id=?").get(account.id).n;
+  counts.tiktokRunning=db.query("SELECT COUNT(*) n FROM tiktok_accounts WHERE account_id=? AND plan_status='running'").get(account.id).n;
+  counts.tiktokWaiting=db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE account_id=? AND status='waiting' AND selected=1").get(account.id).n;
+  counts.tiktokPosted=db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE account_id=? AND status='posted'").get(account.id).n;
+  counts.tiktokFailed=db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE account_id=? AND status='failed'").get(account.id).n;
+  counts.problems+=counts.tiktokFailed;
   const analytics=analyticsFor(account,28), safe=safeModeFor(account);
   return json({counts,best:analytics.best,calendar,analytics,safeMode:safe,
    worker:{lastAt:getSetting("worker_last_at",null),everyMinutes:5,autoRetry:true,autoRescanDaily:true},
@@ -1933,8 +2218,8 @@ async function api(req, path) {
   const account = auth?.account;
   const ownerOnly = () => account && account.role === "owner";
 
-  if (path.startsWith("/api/tiktok/") || path === "/api/admin/tiktok" || path.startsWith("/api/research/") || path.startsWith("/api/video/") || path === "/api/admin/ai")
-    return fail("This part was removed from RozPage. RozPage is only for Facebook Pages management and Facebook video uploading now.", 410);
+  if (path.startsWith("/api/research/") || path.startsWith("/api/video/") || path === "/api/admin/ai")
+    return fail("This part was removed from RozPage. RozPage is for Facebook Pages and TikTok Accounts now.", 410);
   if (path === "/api/public") return json({ brand: brand(), plans: plans(), terms: getSetting("terms", ""), privacy: getSetting("privacy", ""), ownerExists: !!db.query("SELECT id FROM accounts WHERE role='owner'").get() });
   if (path === "/api/health") return json({ ok: true, app: brand().name, time: new Date().toISOString() });
 
@@ -2205,8 +2490,9 @@ async function api(req, path) {
   const ttRedirect = (params) => new Response(null, { status: 302, headers: { location: `/?${new URLSearchParams(params)}` } });
   const ownTikTok = (id) => db.query("SELECT * FROM tiktok_accounts WHERE id=? AND account_id=?").get(Number(id), account.id);
   if (path === "/api/tiktok/status") {
+    if (!needActive(account)) return fail("Your license is not active. Enter your key first.", 403);
     const cfg = tiktokConfig();
-    const out = { configured: !!cfg, auditNote: "Before TikTok audits this app, posts are private (Only me), posting accounts must be private, and at most 5 users can post in 24 hours. Public automatic posting starts after TikTok app review + Direct Post audit." };
+    const out = { configured: !!cfg, audited: tiktokAudited(), auditNote: "Before TikTok audits this app, posts are private (Only me), posting accounts must be private, and at most 5 users can post in 24 hours. Public automatic posting starts after TikTok app review + Direct Post audit." };
     if (ownerOnly()) { out.clientKeyMask = tiktokKeyMask(cfg?.clientKey || ""); out.keyProblem = cfg ? tiktokKeyProblem(cfg.clientKey) : null; out.secretSaved = !!cfg; out.source = cfg?.source || null; out.redirectUri = tiktokRedirectUri(req); }
     return json(out);
   }
@@ -2306,16 +2592,22 @@ async function api(req, path) {
     if (brandContent && privacy === "SELF_ONLY")
       return fail("Branded content cannot be private (Only me). Choose another privacy level.");
     const action = body.action === "start" ? "start" : body.action === "pause" ? "pause" : "save";
+    const sourceType = body.sourceType === "upload" ? "upload" : body.sourceType === "link" ? "link" : (acct.source_type || "link");
+    const category = VIDEO_CATEGORIES.includes(body.category) ? body.category : (acct.category || "Funny");
     if (action === "start") {
-      if (!privacy) return fail("Choose the privacy level first. TikTok does not allow a default privacy level.");
-      if (body.musicConsent !== true) return fail("Tick the TikTok Music Usage Confirmation first, then tap Start uploading.");
+      if (!privacy) return fail("Choose who can watch first. TikTok does not allow a ready-selected choice.");
+      if (!tiktokAudited() && privacy !== "SELF_ONLY")
+        return fail("TikTok approval is not finished yet. For test posting choose Only me, and make this TikTok account private. Public posting starts after TikTok App Review + Direct Post Audit.");
+      if (body.musicConsent !== true) return fail("Tick the agreement box first, then tap Start Uploading.");
+      const ready = db.query("SELECT COUNT(*) n FROM tiktok_queue WHERE tiktok_account_id=? AND selected=1 AND COALESCE(kind,'link')=? AND status IN ('waiting','failed')").get(acct.id, sourceType).n;
+      if (!ready) return fail(sourceType === "upload" ? "Upload at least one My Video first, then tap Start Uploading." : "Add source videos first: paste your source link and tap Find Videos, then tap Start Uploading.");
       const creator = acct.creator_json ? JSON.parse(acct.creator_json) : null;
       if (creator?.privacy_level_options?.length && !creator.privacy_level_options.includes(privacy))
         return fail(`TikTok does not allow that privacy level for this account. Allowed: ${creator.privacy_level_options.join(", ")}. Tap Refresh TikTok settings and choose again.`);
     }
     db.query(`UPDATE tiktok_accounts SET videos_per_day=?, times=?, start_date=?, tz_offset_minutes=?, caption=?, privacy_level=?,
       allow_comment=?, allow_duet=?, allow_stitch=?, commercial_disclosure=?, brand_organic=?, brand_content=?, ai_generated=?,
-      music_consent_at=?, plan_status=?, updated_at=? WHERE id=?`).run(
+      music_consent_at=?, plan_status=?, source_type=?, category=?, custom_category=?, fixed_hashtags=?, updated_at=? WHERE id=?`).run(
       perDay, JSON.stringify(times),
       /^\d{4}-\d{2}-\d{2}$/.test(body.startDate || "") ? body.startDate : (acct.start_date || new Date().toISOString().slice(0, 10)),
       Math.max(-720, Math.min(840, Number(body.tzOffsetMinutes ?? acct.tz_offset_minutes ?? 300))),
@@ -2323,28 +2615,120 @@ async function api(req, path) {
       body.allowComment === true ? 1 : 0, body.allowDuet === true ? 1 : 0, body.allowStitch === true ? 1 : 0,
       disclosure ? 1 : 0, brandOrganic ? 1 : 0, brandContent ? 1 : 0, body.aiGenerated === true ? 1 : 0,
       action === "start" ? now() : (body.musicConsent === true ? now() : acct.music_consent_at),
-      action === "start" ? "running" : action === "pause" ? "paused" : acct.plan_status, now(), acct.id);
+      action === "start" ? "running" : action === "pause" ? "paused" : acct.plan_status,
+      sourceType, category, String(body.customCategory ?? acct.custom_category ?? "").trim().slice(0, 40),
+      String(body.fixedHashtags ?? acct.fixed_hashtags ?? "").slice(0, 200), now(), acct.id);
     const fresh = db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(acct.id);
     reslotTikTok(fresh);
     return json({ ok: true, account: tiktokAccountView(db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(acct.id)),
-      message: action === "start" ? "TikTok uploading is ON. RozPage will post at your times, even if you close the app. Before TikTok audit, posts stay private (Only me)."
+      message: action === "start" ? "TikTok uploading is ON. RozPage will post at your times, even if you close the app. Before TikTok approval, posts stay private (Only me)."
         : action === "pause" ? "TikTok uploading paused for this account." : "TikTok plan saved." });
   }
   if (path === "/api/tiktok/queue") {
     const url = new URL(req.url);
     const acct = ownTikTok(url.searchParams.get("accountId")); if (!acct) return fail("TikTok account not found.", 404);
-    return json({ items: db.query("SELECT * FROM tiktok_queue WHERE tiktok_account_id=? ORDER BY COALESCE(scheduled_at,9999999999999), id LIMIT 500").all(acct.id) });
+    const kind = url.searchParams.get("kind") === "upload" ? "upload" : "link";
+    const items = db.query(`SELECT * FROM tiktok_queue WHERE tiktok_account_id=? AND COALESCE(kind,'link')=?
+      AND status IN ('waiting','failed','working','processing') ORDER BY sort_order, COALESCE(scheduled_at,9999999999999), id LIMIT 500`).all(acct.id, kind)
+      .map(it => { const c = ttCaptionFor(it, acct); const { file_name, ...safe } = it;
+        return { ...safe, video_url: it.kind === "upload" ? "" : it.video_url,
+          thumbUrl: it.thumb_name ? `/api/tiktok/my-videos/thumb?id=${it.id}` : it.thumbnail_url,
+          postTitle: c.title, postCaption: c.caption, captionEdited: !!it.caption_edited }; });
+    return json({ items, total: items.length, kind });
+  }
+  if (path === "/api/tiktok/source" && req.method === "POST") {
+    if (!sameOrigin()) return fail("Please do this from inside RozPage.", 403);
+    const blocked = work(); if (blocked) return blocked;
+    const acct = ownTikTok(body.id); if (!acct) return fail("TikTok account not found.", 404);
+    const input = String(body.input || "").trim().slice(0, 800);
+    if (!/^https?:\/\//.test(input)) return fail("Paste the full source link. Example: https://www.tiktok.com/@youraccount");
+    if (body.rights !== true) return fail("Please tick the box first: this is my own account, or I have permission to post these videos.");
+    const platform = ttPlatformOf(input);
+    if (!platform && !/\.mp4($|\?)/i.test(input)) return fail("Paste a TikTok, YouTube Shorts or Instagram link. Only short vertical videos are used.");
+    db.query("UPDATE tiktok_accounts SET source_input=?, source_platform=?, source_type='link', updated_at=? WHERE id=?")
+      .run(input, platform, now(), acct.id);
+    const fresh = db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(acct.id);
+    if (body.scan === false) return json({ ok: true, account: tiktokAccountView(fresh), message: "Source link saved." });
+    scanTikTokSource(fresh).catch(() => {});
+    return json({ ok: true, account: tiktokAccountView(fresh), message: "Finding short vertical videos… this can take a little time. Videos will appear in See Videos." });
+  }
+  if (path === "/api/tiktok/source/scan") {
+    const url = new URL(req.url);
+    const acct = ownTikTok(url.searchParams.get("id")); if (!acct) return fail("TikTok account not found.", 404);
+    return json({ status: acct.scan_status, found: acct.scan_found, error: acct.scan_error, account: tiktokAccountView(acct) });
+  }
+  if (path === "/api/tiktok/my-videos/thumb") {
+    const url = new URL(req.url);
+    const item = db.query("SELECT * FROM tiktok_queue WHERE id=? AND account_id=? AND kind='upload'").get(Number(url.searchParams.get("id")), account.id);
+    const full = item?.thumb_name ? uploadFilePath({ file_name: item.thumb_name }) : null;
+    if (!full || !existsSync(full)) return fail("Thumbnail not found.", 404);
+    return new Response(Bun.file(full), { headers: { "content-type": "image/jpeg", "cache-control": "private, max-age=3600" } });
+  }
+  if (path === "/api/tiktok/my-videos/upload" && req.method === "POST") {
+    if (!sameOrigin()) return fail("Please upload from inside RozPage.", 403);
+    const blocked = work(); if (blocked) return blocked;
+    let form; try { form = await req.formData(); } catch { return fail("Upload did not arrive. Check internet and tap Upload again. Your saved videos are safe."); }
+    if (form.get("rights") !== "true") return fail("Please tick the box first: these are my own videos, or I have permission to post them.");
+    const acct = ownTikTok(form.get("accountId")); if (!acct) return fail("Choose one of your TikTok accounts first.", 404);
+    const category = VIDEO_CATEGORIES.includes(form.get("category")) ? form.get("category") : (acct.category || "Funny");
+    const customCategory = String(form.get("customCategory") || acct.custom_category || "").trim().slice(0, 40);
+    db.query("UPDATE tiktok_accounts SET category=?, custom_category=?, source_type='upload', updated_at=? WHERE id=?").run(category, customCategory, now(), acct.id);
+    const files = form.getAll("videos").filter(f => f && typeof f.arrayBuffer === "function");
+    if (!files.length) return fail("Tap Choose videos and pick at least one video from your phone.");
+    if (files.length > 100) return fail("Please upload at most 100 videos at one time. Then upload the next batch.");
+    const limit = myVideoLimit(account); let used = myVideoUsed(account.id);
+    let added = 0, skipped = 0; const errors = [];
+    const exts = { ".mp4":"video/mp4", ".mov":"video/quicktime", ".m4v":"video/x-m4v", ".webm":"video/webm", ".mkv":"video/x-matroska" };
+    for (const file of files) {
+      const original = String(file.name || "video.mp4").split(/[\\/]/).pop().slice(0, 160);
+      const ext = extname(original).toLowerCase();
+      if (!exts[ext]) { skipped++; errors.push(`${original}: only MP4, MOV, M4V, WEBM or MKV video files are allowed.`); continue; }
+      if (!file.size) { skipped++; errors.push(`${original}: this file is empty.`); continue; }
+      if (file.size > MY_VIDEO_MAX_BYTES) { skipped++; errors.push(`${original}: too big. One video can be up to ${Math.round(MY_VIDEO_MAX_BYTES/1048576)} MB.`); continue; }
+      if (used >= limit) { skipped++; errors.push(`${original}: your plan saved-video limit is full (${used}/${limit}). Wait for videos to post, delete some, or upgrade.`); continue; }
+      const bytes = Buffer.from(await file.arrayBuffer());
+      const magicOk = ext === ".webm" || ext === ".mkv" ? bytes.subarray(0,4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3]))
+        : bytes.subarray(4,8).toString() === "ftyp";
+      if (!magicOk) { skipped++; errors.push(`${original}: this does not look like a real video file.`); continue; }
+      const hash = createHash("sha256").update(bytes).digest("hex");
+      if (ttDuplicate(acct.id, `file:${hash}`)) {
+        skipped++; errors.push(`${original}: already saved, scheduled or posted on this TikTok account, so RozPage will not post it again.`); continue;
+      }
+      const rel = join(String(account.id), `tt-${acct.id}`, `${hash.slice(0,16)}-${randomBytes(8).toString("hex")}${ext}`);
+      const full = uploadFilePath({ file_name: rel });
+      mkdirSync(join(DATA_DIR, "my-videos", String(account.id), `tt-${acct.id}`), { recursive: true });
+      await Bun.write(full, bytes);
+      let thumbName = null;
+      try {
+        const thumbRel = rel.replace(/\.[^.]+$/, ".jpg"); const thumbFull = uploadFilePath({ file_name: thumbRel });
+        const proc = Bun.spawn(["ffmpeg","-y","-ss","0.5","-i",full,"-frames:v","1","-vf","scale=320:-2",thumbFull], { stdout:"ignore", stderr:"ignore" });
+        const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 15000);
+        await proc.exited; clearTimeout(timer);
+        if (existsSync(thumbFull)) thumbName = thumbRel;
+      } catch {}
+      const maxSort = db.query("SELECT COALESCE(MAX(sort_order),0) m FROM tiktok_queue WHERE tiktok_account_id=? AND kind='upload'").get(acct.id).m;
+      db.query(`INSERT INTO tiktok_queue(account_id,tiktok_account_id,video_url,title,kind,file_name,thumb_name,file_hash,file_size,original_name,sort_order,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(account.id, acct.id, `myvideo://${hash}`, original.replace(/\.[^.]+$/,""), "upload", rel, thumbName, hash, bytes.length, original, maxSort + 1, now(), now());
+      added++; used++;
+    }
+    const fresh = db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(acct.id);
+    reslotTikTok(fresh);
+    const freshLimit = myVideoLimit(account);
+    return json({ ok: true, added, skipped, errors: errors.slice(0, 20), accountId: acct.id,
+      used: myVideoUsed(account.id), limit: freshLimit === Infinity ? null : freshLimit,
+      message: `${added} video(s) saved in My Videos for ${acct.display_name}.${skipped ? ` ${skipped} skipped.` : ""}` });
   }
   if (path === "/api/tiktok/queue/add" && req.method === "POST") {
     if (!sameOrigin()) return fail("Please do this from inside RozPage.", 403);
     const blocked = work(); if (blocked) return blocked;
     if (body.rights !== true) return fail("Please tick the box first: these are your own videos, or you have permission to post them.");
-    const acct = ownTikTok(body.accountId); if (!acct) return fail("TikTok account not found.", 404);
+    const acct = ownTikTok(body.accountId ?? body.id); if (!acct) return fail("TikTok account not found.", 404);
     const links = [...new Set(String(body.links || "").split(/\s+/).map((x) => x.trim()).filter((x) => /^https?:\/\//.test(x)))].slice(0, 1000);
     if (!links.length) return fail("Paste at least one full video link, one per line. TikTok video links and direct .mp4 links work in this version.");
     let added = 0, skipped = 0;
     for (const link of links) {
-      const r = db.query("INSERT OR IGNORE INTO tiktok_queue(account_id,tiktok_account_id,video_url,caption,created_at,updated_at) VALUES(?,?,?,?,?,?)")
+      if (ttDuplicate(acct.id, videoFingerprint(link))) { skipped++; continue; }
+      const r = db.query("INSERT OR IGNORE INTO tiktok_queue(account_id,tiktok_account_id,video_url,caption,kind,created_at,updated_at) VALUES(?,?,?,?,?,'link',?,?)")
         .run(account.id, acct.id, link.slice(0, 800), String(body.caption || "").slice(0, 2200), now(), now());
       r.changes ? added++ : skipped++;
     }
@@ -2357,13 +2741,28 @@ async function api(req, path) {
     if (!item) return fail("Video not found.", 404);
     if (body.delete) {
       if (item.status === "posted") return fail("This video is already posted on TikTok. Delete it inside TikTok if needed.");
+      if (!["waiting","failed"].includes(item.status)) return fail("Only waiting or failed videos can be deleted.", 409);
+      ttDeleteUploadFile(item);
       db.query("DELETE FROM tiktok_queue WHERE id=?").run(item.id);
     } else {
+    if (body.move === "up" || body.move === "down") {
+      const rows = db.query("SELECT * FROM tiktok_queue WHERE tiktok_account_id=? AND COALESCE(kind,'link')=? AND status IN ('waiting','failed','working') ORDER BY sort_order, id").all(item.tiktok_account_id, item.kind || "link");
+      const idx = rows.findIndex(r => r.id === item.id); const other = rows[idx + (body.move === "up" ? -1 : 1)];
+      if (other) { rows.forEach((r,i)=>db.query("UPDATE tiktok_queue SET sort_order=?, updated_at=? WHERE id=?").run(i+1, now(), r.id));
+        db.query("UPDATE tiktok_queue SET sort_order=? WHERE id=?").run(idx + (body.move === "up" ? 0 : 2), item.id);
+        db.query("UPDATE tiktok_queue SET sort_order=? WHERE id=?").run(idx + 1, other.id); }
+    }
+    if (typeof body.title === "string" && item.kind === "upload")
+      db.query("UPDATE tiktok_queue SET title=?, original_name=?, caption='', caption_edited=0, updated_at=? WHERE id=?").run(body.title.trim().slice(0,160), body.title.trim().slice(0,160), now(), item.id);
     if (typeof body.selected === "boolean") db.query("UPDATE tiktok_queue SET selected=?, updated_at=? WHERE id=?").run(body.selected ? 1 : 0, now(), item.id);
-      if (typeof body.caption === "string") db.query("UPDATE tiktok_queue SET caption=?, updated_at=? WHERE id=?").run(body.caption.slice(0, 2200), now(), item.id);
+      if (typeof body.caption === "string") {
+        const edited = body.caption.trim().slice(0, 2200);
+        db.query("UPDATE tiktok_queue SET caption=?, caption_edited=?, updated_at=? WHERE id=?").run(edited, edited ? 1 : 0, now(), item.id);
+      }
     if (body.retry && item.status === "failed") {
         if (item.publish_id) return fail("TikTok already started this post, so RozPage will not start it again. Check the TikTok account first.");
-        db.query("UPDATE tiktok_queue SET status='waiting', error=NULL, next_attempt_at=NULL, updated_at=? WHERE id=?").run(now(), item.id);
+        db.query("DELETE FROM tiktok_video_ledger WHERE queue_id=? AND status='claimed'").run(item.id);
+        db.query("UPDATE tiktok_queue SET status='waiting', error=NULL, attempts=0, next_attempt_at=NULL, updated_at=? WHERE id=?").run(now(), item.id);
       }
     }
     const acct = db.query("SELECT * FROM tiktok_accounts WHERE id=?").get(item.tiktok_account_id);
@@ -2373,9 +2772,9 @@ async function api(req, path) {
   if (path === "/api/tiktok/queue/run" && req.method === "POST") {
     if (!sameOrigin()) return fail("Please do this from inside RozPage.", 403);
     const blocked = work(); if (blocked) return blocked;
-    const acct = ownTikTok(body.accountId); if (!acct) return fail("TikTok account not found.", 404);
-    const item = db.query(`SELECT * FROM tiktok_queue WHERE tiktok_account_id=? AND selected=1 AND status IN ('waiting','processing')
-      ORDER BY CASE status WHEN 'processing' THEN 0 ELSE 1 END, COALESCE(scheduled_at,9999999999999), id LIMIT 1`).get(acct.id);
+    const acct = ownTikTok(body.accountId ?? body.id); if (!acct) return fail("TikTok account not found.", 404);
+    const item = db.query(`SELECT * FROM tiktok_queue WHERE tiktok_account_id=? AND selected=1 AND COALESCE(kind,'link')=? AND status IN ('waiting','processing')
+      ORDER BY CASE status WHEN 'processing' THEN 0 ELSE 1 END, sort_order, COALESCE(scheduled_at,9999999999999), id LIMIT 1`).get(acct.id, acct.source_type === "upload" ? "upload" : "link");
     if (!item) return json({ ok: true, tried: 0, message: "No waiting video for this TikTok account. Add video links first." });
     const result = await processTikTokItem(item.id);
     return json({ ok: result.ok !== false, tried: 1, result,
@@ -2392,6 +2791,8 @@ async function api(req, path) {
         await tiktokJson(`${TT_API}/v2/oauth/revoke/`, ttForm({ client_key: cfg.clientKey, client_secret: cfg.clientSecret, token }));
       } catch { /* local disconnect still happens; never block removal */ }
     }
+    for (const it of db.query("SELECT * FROM tiktok_queue WHERE tiktok_account_id=? AND kind='upload'").all(acct.id)) ttDeleteUploadFile(it);
+    db.query("DELETE FROM tiktok_video_ledger WHERE tiktok_account_id=?").run(acct.id);
     db.query("DELETE FROM tiktok_queue WHERE tiktok_account_id=?").run(acct.id);
     db.query("DELETE FROM tiktok_accounts WHERE id=?").run(acct.id);
     logActivity(account.id, "tiktok", `TikTok account disconnected: ${acct.display_name}.`);
@@ -2426,7 +2827,9 @@ async function api(req, path) {
       failed: sourcesRows.reduce((n, x) => n + (x.counts.failed || 0), 0),
     };
     const limit = myVideoLimit(account);
+    const ttRows = db.query("SELECT * FROM tiktok_accounts WHERE account_id=? ORDER BY id").all(account.id).map(tiktokAccountView);
     return json({ pages: pagesRows, sources: sourcesRows, fbCounts, categories: VIDEO_CATEGORIES,
+      tiktokAccounts: ttRows, tiktokStatus: { configured: !!tiktokConfig(), audited: tiktokAudited() },
       myVideos: { used: myVideoUsed(account.id), limit: limit === Infinity ? null : limit, maxFileMb: Math.round(MY_VIDEO_MAX_BYTES / 1048576) },
       facebookIdentities: db.query("SELECT * FROM fb_identities WHERE account_id=? ORDER BY name").all(account.id).map(fbIdentityView),
       license: licenseFor(account),
@@ -2917,13 +3320,14 @@ async function api(req, path) {
         if (!clientSecret && !existing) return fail("Paste the TikTok Client Secret. It is encrypted and never shown again.");
         if (clientSecret) { const sp = tiktokSecretProblem(clientSecret); if (sp) return fail(sp); }
         setSetting("tiktok_app", { clientKey, secretEnc: clientSecret ? encryptToken(clientSecret) : getSetting("tiktok_app", {}).secretEnc });
+        if (typeof body.audited === "boolean") setSetting("tiktok_audited", body.audited);
         const mask = tiktokKeyMask(clientKey);
         audit("tiktok_app_saved", `Client Key ${mask.display}`);
         return json({ ok: true, configured: true, clientKeyMask: mask, secretSaved: true, redirectUri: tiktokRedirectUri(req),
           message: `TikTok app saved. Saved Client Key check: ${mask.display}. Compare the first 2 and last 2 letters with TikTok Credentials (Production app). If they match, tap Connect TikTok in My App.` });
       }
       const cfg = tiktokConfig();
-      return json({ configured: !!cfg, clientKeyMask: tiktokKeyMask(cfg?.clientKey || ""), keyProblem: cfg ? tiktokKeyProblem(cfg.clientKey) : null, secretSaved: !!cfg, source: cfg?.source || null, redirectUri: tiktokRedirectUri(req) });
+      return json({ configured: !!cfg, audited: tiktokAudited(), clientKeyMask: tiktokKeyMask(cfg?.clientKey || ""), keyProblem: cfg ? tiktokKeyProblem(cfg.clientKey) : null, secretSaved: !!cfg, source: cfg?.source || null, redirectUri: tiktokRedirectUri(req) });
     }
     if (path === "/api/admin/settings" && req.method === "POST") {
       if (body.brand) setSetting("brand", { ...brand(), ...body.brand });
