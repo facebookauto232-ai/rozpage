@@ -161,6 +161,7 @@ async function appView(){
   if(MODULE==="home")return overviewView();
   if(MODULE==="history")return historyView();
   if(MODULE==="tiktok")return tiktokView();
+  if(MODULE==="workflows")return workflowsView();
   const w=await api("/api/workspace");
   const fb=await api("/api/facebook/status").catch(()=>({configured:false}));
   const pend=await api("/api/facebook/pending").catch(()=>({pages:[]}));
@@ -171,14 +172,21 @@ async function appView(){
   <span class="pill">${w.pages.length} / ${lic.maxPages>9999?"∞":lic.maxPages} Pages</span></p>
   <h2>Your dashboard</h2>
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:10px;text-align:center">
-  ${[["Facebook IDs",(w.facebookIdentities||[]).filter(i=>i.status==="connected").length],["Pages",w.fbCounts.total],["Running",w.fbCounts.running],["Paused",w.fbCounts.paused],["Problem",w.fbCounts.problem],["Scheduled",w.fbCounts.scheduled],["Posted",w.fbCounts.posted],["Failed",w.fbCounts.failed]].map(([l,n])=>`<div class="note" style="margin:0"><div style="font-size:30px;font-weight:800">${n}</div><small>${l}</small></div>`).join("")}
+  ${[["Pages",(w.dash||{}).pages??w.fbCounts.total],["Workflows",(w.dash||{}).workflows||0],["Waiting",(w.dash||{}).waiting||0],["Posted Today",(w.dash||{}).postedToday||0],["Failed",(w.dash||{}).failed||0],["Next Up",(w.dash||{}).nextUp?when(w.dash.nextUp):"—"]].map(([l,n])=>`<div class="note" style="margin:0"><div style="font-size:24px;font-weight:800;word-break:break-word">${n}</div><small>${l}</small></div>`).join("")}
   </div></div>
-  <div class="card"><h2>Step 1 — Connect Facebook ID</h2>
-  <p><strong>Market style, no token:</strong> tap Connect Facebook ID, log in with one Facebook ID, select its Pages, tap Allow. Every selected Page gets its own card below with its own source and times. One ID can bring 10 Pages, another ID can bring 10 more — connect ID after ID until all 200–300 Pages are here.</p>
+  <div class="card"><h2>Step 1 — Connect your Pages (2 options)</h2>
+  <p><strong>Option 1 — Facebook Login (recommended):</strong> tap Connect Facebook ID, log in with one Facebook ID, select its Pages, tap Allow. Every selected Page gets its own card below with its own source and times. One ID can bring 10 Pages, another ID can bring 10 more — connect ID after ID until all 200–300 Pages are here.</p>
   <div id="fb-err"></div>
   ${fb.configured?`<p class="good">Meta app setup is saved. Connect Facebook ID is ready for login.</p>`
     :`<p class="warn">Connect Facebook ID is installed, but it will not work until the owner Meta app setup is saved.${ME.account.role==="owner"?" Open Admin → Facebook Setup and save your Meta App ID and App Secret. Then this button will work.":" Ask the seller to finish Meta app setup. Then this button will work."}</p>`}
   <button class="primary wide" style="font-size:19px;padding:16px" onclick="connectFacebook()">${(w.facebookIdentities||[]).length?"Connect another Facebook ID":"Connect Facebook ID"}</button>
+  <details class="note" style="margin-top:12px"><summary><strong>Option 2 — Page Access Token (advanced)</strong></summary>
+  <p class="warn">⚠️ A Page Access Token is secret like a password. Use only your own Page token. Never share it, never send it in chat or a screenshot. Paste it only here inside RozPage. It is encrypted, never shown again, and Disconnect deletes it.</p>
+  <label>Page Access Token</label>
+  <input id="token-input" type="password" autocomplete="off" placeholder="Paste Page Access Token here">
+  <label><input type="checkbox" id="token-own"> This is my own Page and my Page Access Token.</label>
+  <button class="wide" style="font-size:17px;min-height:52px" onclick="connectToken()">Connect Page with Token</button>
+  <div id="token-msg"></div></details>
   ${pend.pages.length?`<div class="note"><h3>Choose Pages from ${esc(pend.pages[0].fb_user_name||"this Facebook ID")}</h3>
     <p class="dim">Tick the Pages you want in RozPage. Your plan: ${pend.currentPages} / ${pend.maxPages>9999?"∞":pend.maxPages} Pages used.</p>
     <input placeholder="Search these Pages…" value="${esc(PEND_SEARCH)}" oninput="PEND_SEARCH=this.value;render()">
@@ -241,7 +249,7 @@ function fbPageCard(w,p){
   const disc=p.connectionStatus==="disconnected";
   return `<div class="item"><label style="font-weight:400"><input type="checkbox" class="fb-sel" value="${p.id}" ${FB_SELECTED.has(p.id)?"checked":""} onchange="fbToggleSel(${p.id},this.checked)"> <strong>${esc(p.label)}</strong></label>
   <span class="pill">${esc(p.page_id)}</span>${p.category?` <span class="pill">${esc(p.category)}</span>`:""}
-  <span class="pill">${disc?"Disconnected":src?esc(src.status):"Needs source"}</span><br>
+  <span class="pill">${disc?"Disconnected":src?esc(src.status):"Needs source"}</span> <span class="pill">${p.connectionMethod==="token"?"🔑 Token "+esc(p.tokenMask||""):"📘 Facebook Login"}</span><br>
   <span class="${p.last_test_status==="connected"?"good":p.last_test_status==="failed"?"bad":"warn"}">${esc(p.last_test_message||"Not tested yet")}</span>
   ${src?`<br><small>Waiting ${src.counts.waiting||0} · Scheduled ${src.counts.scheduled||0} · Posted ${src.counts.posted||0} · Failed ${src.counts.failed||0}${src.nextAt?` · Next ${when(src.nextAt)}`:""}</small>
   ${src.scheduledUntil?`<br><small>Scheduled on Facebook until ${when(src.scheduledUntil)}. RozPage adds more videos slowly by itself (about 2 weeks ahead), so Facebook does not limit this Page.</small>`:""}
@@ -272,10 +280,10 @@ function fbPageCard(w,p){
     </div>
     <p><span class="pill">Saved My Videos: ${mv.used||0} / ${mv.limit==null?"Unlimited":mv.limit}</span>
     <span class="pill">One video up to ${mv.maxFileMb||200} MB</span></p>
-    <label>Choose many videos from your phone</label>
-    <input type="file" id="my-files-${p.id}" accept="video/mp4,video/quicktime,video/x-m4v,video/webm,video/x-matroska,.mp4,.mov,.m4v,.webm,.mkv" multiple>
+    <label>Choose many videos / photos from your phone</label>
+    <input type="file" id="my-files-${p.id}" accept="video/mp4,video/quicktime,video/x-m4v,video/webm,video/x-matroska,image/jpeg,image/png,image/webp,.mp4,.mov,.m4v,.webm,.mkv,.jpg,.jpeg,.png,.webp" multiple>
     <label><input type="checkbox" id="my-rights-${p.id}"> These are my own videos, or I have permission to post them.</label>
-    <button type="button" class="primary wide" style="font-size:17px;min-height:52px" onclick="uploadMyVideos(${p.id})">⬆ Upload My Videos</button>
+    <button type="button" class="primary wide" style="font-size:17px;min-height:52px" onclick="uploadMyVideos(${p.id})">⬆ Upload My Videos / Photos</button>
     <div id="my-progress-${p.id}" style="display:none;margin:8px 0"><progress id="my-bar-${p.id}" max="100" value="0" style="width:100%;height:22px"></progress>
     <small id="my-progress-text-${p.id}">Uploading… keep this page open.</small></div>
     <div id="my-msg-${p.id}"></div>
@@ -288,6 +296,13 @@ function fbPageCard(w,p){
     <option value="facebook" ${!src||src.schedule_mode==="facebook"?"selected":""}>2-week rolling scheduling (safe, slow)</option>
     <option value="daily" ${src&&src.schedule_mode==="daily"?"selected":""}>Daily posting</option></select></details>
   <div id="src-times-${p.id}">${times.slice(0,perDay).map((t,i)=>`<label>Time ${i+1} (your local time)</label><input type="time" class="src-time-${p.id}" value="${esc(t)}">`).join("")}</div>
+  <label>Post Type</label>
+  <div class="row" role="radiogroup" aria-label="Post type">
+  ${[["video","🎬 Video"],["reel","🎞️ Reel"],["photo","🖼️ Photo"],["story","⭕ Story"]].map(([v,l])=>`<button type="button" class="grow tab ${((src&&src.post_as)||"reel")===v?"on":""}" style="min-height:52px;font-size:16px" onclick="document.querySelectorAll('.posttype-${p.id}').forEach(x=>x.classList.remove('on'));this.classList.add('on');document.querySelector('#src-postas-${p.id}').value='${v}'">${l}</button>`).join("")}
+  </div><input type="hidden" id="src-postas-${p.id}" class="posttype-val-${p.id}" value="${esc((src&&src.post_as)||"reel")}">
+  <small class="dim">Video/Reel for videos · Photo for JPG/PNG/WEBP photos · Story posts only to Story (no Facebook scheduling, RozPage posts at your time). Also-post-to-Story below can add Story with Video/Reel/Photo.</small>
+  <label>Caption</label><select id="src-capmode-${p.id}"><option value="auto" ${!src||src.caption_mode!=="custom"?"selected":""}>Automatic title + exactly 5 hashtags</option><option value="custom" ${src&&src.caption_mode==="custom"?"selected":""}>My caption template</option></select>
+  <input id="src-captpl-${p.id}" placeholder="{title} — follow for more! #reels" value="${esc(src?src.caption_template||"":"")}">
   <label>Your fixed hashtags (automatic title + 5 hashtags per video)</label>
   <input id="src-tags-${p.id}" placeholder="#motivation #pakistan" value="${esc(src?src.fixed_hashtags:"")}">
   <label class="story-toggle"><input type="checkbox" id="src-story-${p.id}" ${!src||src.story_enabled?"checked":""}>
@@ -300,7 +315,7 @@ function fbPageCard(w,p){
   <button class="grow" onclick="scanSourceUi(${src.id})">Scan all short videos</button>
   <button class="grow" onclick="testPage(${p.id})">Test connection</button>
   <button class="grow" onclick="pageInsights(${p.id})">Page insights</button>
-  <button class="danger grow" onclick="deletePage(${p.id})">Remove Page</button></div></details>`
+  <button class="danger grow" onclick="disconnectPage(${p.id})">Disconnect (delete token)</button><button class="danger grow" onclick="deletePage(${p.id})">Remove Page</button></div></details>`
   :`<details><summary><strong>More actions</strong></summary><div class="row">
   <button class="grow" onclick="testPage(${p.id})">Test connection</button>
   <button class="grow" onclick="pageInsights(${p.id})">Page insights</button>
@@ -370,7 +385,7 @@ async function savePageSource(pageId,sourceId){
     videosPerDay:Number($("#src-perday-"+pageId).value),times:[...document.querySelectorAll(".src-time-"+pageId)].map(x=>x.value),
     startDate:new Date().toISOString().slice(0,10),scheduleMode:$("#src-mode-"+pageId).value,
     fixedHashtags:$("#src-tags-"+pageId).value,tzOffsetMinutes:-new Date().getTimezoneOffset(),safeMode:true,storyEnabled:$("#src-story-"+pageId).checked,
-    sourceType:PAGE_TAB[pageId]||"link",category:$("#src-category-"+pageId)?.value||"Funny",customCategory:$("#src-custom-"+pageId)?.value||""});
+    postAs:$("#src-postas-"+pageId)?.value||"reel",captionMode:$("#src-capmode-"+pageId)?.value||"auto",captionTemplate:$("#src-captpl-"+pageId)?.value||"",sourceType:PAGE_TAB[pageId]||"link",category:$("#src-category-"+pageId)?.value||"Funny",customCategory:$("#src-custom-"+pageId)?.value||""});
   QUEUE_SOURCE=d.source.id;FLASH=[d.warning,d.note].filter(Boolean).join(" ");render()}
   catch(e){FLASH=e.message;render()}
 }
@@ -408,6 +423,16 @@ async function activate(){try{const d=await api("/api/activate",{code:$("#key").
 async function connectFacebook(){
   try{const d=await api("/api/facebook/connect/start",{});location.href=d.url}
   catch(e){$("#fb-err").innerHTML=errBox(e)}
+}
+async function connectToken(){
+  const msg=$("#token-msg");
+  try{const d=await api("/api/pages/token",{token:$("#token-input").value,own:$("#token-own").checked});
+    $("#token-input").value="";FLASH=d.message;render()}
+  catch(e){if(msg)msg.innerHTML=errBox(e);else{FLASH=e.message;render()}}
+}
+async function disconnectPage(id){
+  if(!confirm("Disconnect this Page? Its token is deleted from RozPage and uploading pauses. Videos/history stay saved. You can reconnect any time."))return;
+  try{const d=await api("/api/pages/disconnect",{id});FLASH=d.message;render()}catch(e){FLASH=e.message;render()}
 }
 async function connectSelected(){
   const pageIds=[...document.querySelectorAll(".fb-pick:checked")].map(x=>x.value);
@@ -607,9 +632,9 @@ boot().catch(e=>{app.innerHTML=`<div class="card"><h1>RozPage</h1><p class="bad"
 
 // ---- Dashboard modules: Facebook Pages only ----
 let MODULE="home";
-function moduleTabs(){const tabs=[["home","🏠 Dashboard"],["facebook","📘 Facebook Pages"],["tiktok","🎵 TikTok Accounts"],["history","⚠️ History / Problems"]];
+function moduleTabs(){const tabs=[["home","🏠 Dashboard"],["facebook","📘 Facebook Pages"],["workflows","⚡ Workflows"],["tiktok","🎵 TikTok Accounts"],["history","⚠️ History / Problems"]];
  return `<div class="card"><div class="row">${tabs.map(t=>`<button class="grow tab ${MODULE===t[0]?"on":""}" onclick="setModule('${t[0]}')">${t[1]}</button>`).join("")}</div>
- <p class="dim" style="margin:8px 0 0">Facebook Pages and TikTok Accounts, side by side: every Page and every TikTok account has its own videos and times, and uploads automatically.</p></div>`;}
+ <p class="dim" style="margin:8px 0 0">Page cards = every Page its own source. Workflows = one source posting to many Pages together. TikTok Accounts side by side.</p></div>`;}
 function setModule(m){MODULE=m;VIEW="app";render();window.scrollTo(0,0)}
 async function overviewView(){
  const o=await api("/api/overview");const c=o.counts,a=o.analytics||{best:[],needsAttention:[],daily:[],totals:{}},safe=o.safeMode||{warnings:[]};
@@ -649,6 +674,100 @@ async function historyView(){
  ${o.activity.map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join("")||'<p class="dim">No history yet.</p>'}</div>`);
 }
 
+
+// ---- Advanced Workflows: one source -> many Pages together ----
+let WF_SEARCH="", WF_EDIT=null;
+async function workflowsView(){
+  const w=await api("/api/workspace");
+  const d=w.dash||{};
+  const groups={}; for(const p of w.pages){const k=p.fb_user_name||(p.connectionMethod==="token"?"Token Pages":"Facebook Login");(groups[k]=groups[k]||[]).push(p)}
+  shell(moduleTabs()+`
+  <div class="card"><h1>⚡ Workflows</h1>
+  <p>One source, many Pages together. Page cards still work separately — both options are yours.</p>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:10px;text-align:center">
+  ${[["Pages",d.pages||0],["Workflows",d.workflows||0],["Waiting",d.waiting||0],["Posted Today",d.postedToday||0],["Failed",d.failed||0],["Next Up",d.nextUp?when(d.nextUp):"—"]].map(([l,n])=>`<div class="note" style="margin:0"><div style="font-size:24px;font-weight:800">${n}</div><small>${l}</small></div>`).join("")}
+  </div></div>
+  <div class="card"><h2>${WF_EDIT?"Edit Workflow":"➕ New Workflow"}</h2>
+  <label>Workflow name</label><input id="wf-name" placeholder="Example: Motivation daily" value="${esc(WF_EDIT?WF_EDIT.name:"")}">
+  <label>Source</label><select id="wf-kind">
+    <option value="link" ${!WF_EDIT||WF_EDIT.source_kind==="link"?"selected":""}>🔗 Source link — YouTube / TikTok / Instagram / Drive folder / Google Sheet</option>
+    <option value="my" ${WF_EDIT&&WF_EDIT.source_kind==="my"?"selected":""}>📱 My Videos / My Photos pool (uploaded in Page cards)</option></select>
+  <label>Source link</label><input id="wf-input" placeholder="https://www.youtube.com/@yourchannel or Drive folder / Sheet link" value="${esc(WF_EDIT?WF_EDIT.input:"")}">
+  <small class="dim">Drive folder / Sheet must be public: Share → Anyone with the link → Viewer. Sheet columns: title, url, caption. Photo links work with 🖼️ Photo / ⭕ Story.</small>
+  <label>Post Type</label><div class="row">
+  ${[["video","🎬 Video"],["reel","🎞️ Reel"],["photo","🖼️ Photo"],["story","⭕ Story"]].map(([v,l])=>`<button type="button" class="grow tab wf-posttype ${((WF_EDIT&&WF_EDIT.post_as)||"reel")===v?"on":""}" style="min-height:52px;font-size:16px" onclick="document.querySelectorAll('.wf-posttype').forEach(x=>x.classList.remove('on'));this.classList.add('on');document.querySelector('#wf-postas').value='${v}'">${l}</button>`).join("")}
+  </div><input type="hidden" id="wf-postas" value="${esc((WF_EDIT&&WF_EDIT.post_as)||"reel")}">
+  <label><input type="checkbox" id="wf-story" ${!WF_EDIT||WF_EDIT.story_enabled?"checked":""}> <strong>Also post to Story</strong> (with Video/Reel/Photo)</label>
+  <label>Tick Pages for this Workflow</label>
+  <input placeholder="Search Pages…" value="${esc(WF_SEARCH)}" oninput="WF_SEARCH=this.value;render()">
+  <label><input type="checkbox" onchange="document.querySelectorAll('.wf-page').forEach(x=>{if(x.closest('label').style.display!=='none')x.checked=this.checked})"> <strong>Select All Pages</strong></label>
+  ${Object.entries(groups).map(([g,ps])=>`<p><strong>${esc(g)}</strong></p>${ps.map(p=>{
+    const show=!WF_SEARCH||(p.label+" "+p.page_id).toLowerCase().includes(WF_SEARCH.toLowerCase());
+    const checked=WF_EDIT&&WF_EDIT.pages.some(x=>x.pageRowId===p.id);
+    return `<label style="font-weight:400;display:${show?"block":"none"}"><input type="checkbox" class="wf-page" value="${p.id}" ${checked?"checked":""} ${p.connectionStatus==="disconnected"?"disabled":""}>
+    <strong>${esc(p.label)}</strong> <span class="pill">${p.connectionMethod==="token"?"🔑 Token":"📘 Login"}</span>${p.connectionStatus==="disconnected"?` <span class="pill">Disconnected</span>`:""}</label>`}).join("")}`).join("")||`<p class="dim">No Pages yet. Connect Facebook Login or Page Token in Facebook Pages tab first.</p>`}
+  <p class="warn">⚠️ Same video on many Pages can look like reused content to Facebook. Varied captions help. Own/permitted content only.</p>
+  <div class="row"><span class="grow"><label>Timing</label><select id="wf-timing">
+    <option value="daily" ${!WF_EDIT||WF_EDIT.timing_mode!=="asap"?"selected":""}>Daily times (Pakistan)</option>
+    <option value="asap" ${WF_EDIT&&WF_EDIT.timing_mode==="asap"?"selected":""}>As soon as found</option></select></span>
+  <span class="grow"><label>Videos/day per Page</label><select id="wf-perday">${[1,2,3].map(n=>`<option ${((WF_EDIT&&WF_EDIT.videos_per_day)||1)===n?"selected":""}>${n}</option>`).join("")}</select></span></div>
+  <div class="row">${[0,1,2].map(i=>`<span class="grow"><label>Time ${i+1}</label><input type="time" class="wf-time" value="${esc((WF_EDIT&&WF_EDIT.times&&WF_EDIT.times[i])||["09:00","14:00","19:00"][i])}"></span>`).join("")}</div>
+  <label>Caption</label><select id="wf-capmode">
+    <option value="auto" ${!WF_EDIT||WF_EDIT.caption_mode!=="custom"?"selected":""}>Automatic title + exactly 5 hashtags (varied per Page)</option>
+    <option value="custom" ${WF_EDIT&&WF_EDIT.caption_mode==="custom"?"selected":""}>My caption template</option></select>
+  <input id="wf-captpl" placeholder="{title} — follow for more! #reels" value="${esc(WF_EDIT?WF_EDIT.caption_template||"":"")}">
+  <label>Fixed hashtags</label><input id="wf-tags" placeholder="#motivation #pakistan" value="${esc(WF_EDIT?WF_EDIT.fixed_hashtags||"":"")}">
+  <label><input type="checkbox" id="wf-rights"> These are my own videos/photos, or I have permission to post them.</label>
+  <div class="row"><button class="green grow" style="font-size:18px;min-height:56px" onclick="saveWorkflow(true)">▶ Start Workflow</button>
+  <button class="grow" style="min-height:56px" onclick="saveWorkflow(false)">Save paused</button>
+  ${WF_EDIT?`<button class="grow" onclick="WF_EDIT=null;render()">Cancel edit</button>`:""}</div>
+  <div id="wf-msg"></div></div>
+  ${(w.workflows||[]).map(x=>`<div class="card"><h2>${esc(x.name)} <span class="pill">${esc(x.status)}</span>
+    <span class="pill">${{video:"🎬 Video",reel:"🎞️ Reel",photo:"🖼️ Photo",story:"⭕ Story"}[x.post_as]||x.post_as}</span>
+    <span class="pill">${x.timing_mode==="asap"?"As soon as found":"Daily "+esc((x.times||[]).join(", "))}</span></h2>
+    <p><small>Source: ${esc(x.source_kind==="my"?"My Videos / My Photos pool":x.input)}<br>
+    Pages (${x.pages.length}): ${x.pages.map(p=>esc(p.label)).join(", ")}<br>
+    Waiting ${x.counts.waiting} · Scheduled ${x.counts.scheduled} · Posted ${x.counts.posted} · Failed ${x.counts.failed}${x.nextAt?` · Next ${when(x.nextAt)}`:""}</small></p>
+    <p class="note"><strong>WILL POST AS (sample):</strong><br>${esc(x.previewCaption||"").replace(/\n/g,"<br>")}</p>
+    ${x.pages.filter(p=>p.problem).map(p=>`<p class="bad">${esc(p.label)}: ${esc(p.problem)}</p>`).join("")}
+    <div class="row">
+    <button class="grow ${x.status==="paused"?"green":""}" style="min-height:52px" onclick="wfStatus(${x.id},'${x.status==="paused"?"running":"paused"}')">${x.status==="paused"?"▶ Start":"⏸ Pause"}</button>
+    <button class="grow" onclick="wfQueue(${x.id})">See Videos</button>
+    <button class="grow" onclick="wfScan(${x.id})">Scan / Refresh pool</button></div>
+    <div class="row"><button class="grow" onclick='WF_EDIT=${JSON.stringify(x).replace(/'/g,"&#39;")};render();window.scrollTo(0,0)'>Edit</button>
+    <button class="grow" onclick="wfRetry(${x.id})">Retry failed only</button>
+    <button class="danger grow" onclick="wfDelete(${x.id},'${esc(x.name).replace(/'/g,"")}')">Delete</button></div>
+    <div id="wf-queue-${x.id}"></div></div>`).join("")||`<div class="card"><p class="dim">No Workflows yet. Make your first Workflow above.</p></div>`}
+  <div class="card"><h2>Live Activity</h2>${(w.activity||[]).slice(0,20).map(a=>`<div class="item"><small>${when(a.created_at)}</small><br>${esc(a.message)}</div>`).join("")||`<p class="dim">Nothing yet.</p>`}</div>`);
+}
+async function saveWorkflow(start){
+  try{const perDay=Number($("#wf-perday").value);
+    const d=await api("/api/workflows",{id:WF_EDIT?WF_EDIT.id:undefined,name:$("#wf-name").value,sourceKind:$("#wf-kind").value,
+      input:$("#wf-input").value,postAs:$("#wf-postas").value,storyEnabled:$("#wf-story").checked,
+      pageIds:[...document.querySelectorAll(".wf-page:checked")].map(x=>Number(x.value)),
+      timingMode:$("#wf-timing").value,videosPerDay:perDay,
+      times:[...document.querySelectorAll(".wf-time")].map(x=>x.value).slice(0,perDay),
+      captionMode:$("#wf-capmode").value,captionTemplate:$("#wf-captpl").value,fixedHashtags:$("#wf-tags").value,
+      rights:$("#wf-rights").checked,start});
+    WF_EDIT=null;FLASH=d.message;render()}
+  catch(e){const m=$("#wf-msg");if(m)m.innerHTML=errBox(e);else{FLASH=e.message;render()}}
+}
+async function wfStatus(id,status){try{const d=await api("/api/workflows/status",{id,status});FLASH=d.message}catch(e){FLASH=e.message}render()}
+async function wfDelete(id,name){if(!confirm("Delete Workflow "+name+"? Posted videos stay on Facebook."))return;
+  try{const d=await api("/api/workflows/delete",{id});FLASH=d.message}catch(e){FLASH=e.message}render()}
+async function wfRetry(id){try{const d=await api("/api/workflows/retry",{id});FLASH=d.message}catch(e){FLASH=e.message}render()}
+async function wfScan(id){try{const d=await api("/api/workflows/scan",{id});FLASH=d.message}catch(e){FLASH=e.message}render()}
+async function wfQueue(id){
+  const box=$("#wf-queue-"+id);box.innerHTML="<p>Loading videos…</p>";
+  try{const d=await api("/api/workflows/queue?id="+id);
+    box.innerHTML=d.items.length?d.items.map(it=>`<div class="item"><strong>${esc(it.title||"Video")}</strong>
+      <span class="pill">${esc(it.page_label)}</span> <span class="pill">${esc(it.status)}</span>
+      ${it.scheduled_at?`<br><small>${when(it.scheduled_at)}</small>`:""}
+      <br><small>WILL POST AS:<br>${esc(it.postCaption||"").replace(/\n/g,"<br>")}</small>
+      ${it.error?`<p class="bad">${esc(it.error)}</p>`:""}</div>`).join("")
+      :`<p class="dim">No waiting videos yet. Tap Scan / Refresh pool, then check again.</p>`}
+  catch(e){box.innerHTML=errBox(e)}
+}
 // ---- TikTok Accounts: same simple style as Facebook Pages ----
 function ttPrivacyLabel(v){return {PUBLIC_TO_EVERYONE:"Everyone (public)",MUTUAL_FOLLOW_FRIENDS:"Friends",FOLLOWER_OF_CREATOR:"Followers",SELF_ONLY:"Only me (private)"}[v]||v}
 function ttCard(a){
